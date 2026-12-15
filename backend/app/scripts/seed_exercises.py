@@ -1,14 +1,16 @@
 """One-shot exercise seeder script.
 
 Seeds the 6 exercises from the Phase 2 frontend into MongoDB.
-Run from the backend/ directory with the venv active:
+Run from the repository root with the venv active:
 
-    python -m app.scripts.seed_exercises
+    python -m backend.app.scripts.seed_exercises
 
-Uses upsert-on-slug so it is safe to run multiple times (idempotent).
+Idempotent: checks existing slugs/names and uses $setOnInsert so it never
+creates duplicate exercises or overwrites/deletes existing data.
 """
 
 import asyncio
+from datetime import datetime, timezone
 
 from backend.app.database.connection import db_manager
 from backend.app.database.collections import Collections
@@ -144,34 +146,49 @@ EXERCISES = [
 
 
 async def seed() -> None:
-    """Connect to MongoDB and upsert all exercises."""
+    """Connect to MongoDB and insert missing exercises without duplicating or deleting data."""
     print("Connecting to MongoDB...")
     await db_manager.connect()
 
-    col = db_manager.get_collection(Collections.EXERCISES)
-    if col is None:
-        print("ERROR: Could not get exercises collection — is MongoDB running?")
-        return
+    try:
+        col = db_manager.get_collection(Collections.EXERCISES)
+        if col is None:
+            print("ERROR: Could not get exercises collection — database is currently unreachable.")
+            return
 
-    inserted = 0
-    updated = 0
+        inserted = 0
+        skipped = 0
+        now = datetime.now(timezone.utc)
 
-    for ex in EXERCISES:
-        slug = ex["slug"]
-        result = await col.update_one(
-            {"slug": slug},
-            {"$set": ex},
-            upsert=True,
-        )
-        if result.upserted_id:
-            inserted += 1
-            print(f"  [INSERT] {slug}")
-        else:
-            updated += 1
-            print(f"  [UPDATE] {slug}")
+        for ex in EXERCISES:
+            slug = ex["slug"]
+            existing = await col.find_one({"$or": [{"slug": slug}, {"name": ex["name"]}]})
+            if existing is not None:
+                skipped += 1
+                print(f"  [SKIP] {slug} (already exists)")
+                continue
 
-    print(f"\nDone. {inserted} inserted, {updated} updated.")
-    await db_manager.disconnect()
+            result = await col.update_one(
+                {"slug": slug},
+                {
+                    "$setOnInsert": {
+                        **ex,
+                        "created_at": now,
+                        "updated_at": now,
+                    }
+                },
+                upsert=True,
+            )
+            if result.upserted_id:
+                inserted += 1
+                print(f"  [INSERT] {slug}")
+            else:
+                skipped += 1
+                print(f"  [SKIP] {slug} (already exists)")
+
+        print(f"\nDone. {inserted} inserted, {skipped} skipped (existing data preserved).")
+    finally:
+        await db_manager.disconnect()
 
 
 if __name__ == "__main__":

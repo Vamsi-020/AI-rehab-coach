@@ -205,7 +205,11 @@ class TestExercisePrescriptionCRUD:
         patient_id = str(ObjectId())
 
         mock_users = _make_mock_col(find_one_val=therapist_user)
-        mock_patients = _make_mock_col(find_one_val={"_id": ObjectId(patient_id), "user_id": ObjectId()})
+        mock_patients = _make_mock_col(find_one_val={
+            "_id": ObjectId(patient_id),
+            "user_id": ObjectId(),
+            "assigned_therapist_id": therapist_user["_id"],
+        })
         mock_exercises = _make_mock_col(find_one_val=None)
 
         def col_router(name):
@@ -310,11 +314,18 @@ class TestExercisePrescriptionCRUD:
         }
 
         mock_assignments = _make_mock_col(find_one_val=existing_assignment)
+        mock_patients = _make_mock_col(find_one_val={
+            "_id": existing_assignment["patient_id"],
+            "user_id": ObjectId(),
+            "assigned_therapist_id": therapist_user["_id"],
+        })
         mock_exercises = _make_mock_col(find_one_val=None)
 
         def col_router(name):
             if name == "users":
                 return mock_users
+            if name == "patients":
+                return mock_patients
             if name == "exercise_assignments":
                 return mock_assignments
             if name == "exercises":
@@ -327,3 +338,151 @@ class TestExercisePrescriptionCRUD:
         res = client.delete(f"{_ASSIGNMENTS_URL}/{assignment_id}", headers=headers)
         assert res.status_code == 200
         assert res.json()["status"] == "completed"
+
+
+# ---------------------------------------------------------------------------
+# 4. Clinician-Patient Ownership & Access Control Tests
+# ---------------------------------------------------------------------------
+
+class TestPatientAccessControl:
+    """Verify strict clinician-patient ownership enforcement (no bypass)."""
+
+    @patch("backend.app.database.connection.db_manager.get_collection")
+    def test_prescribe_rejected_when_patient_has_no_assigned_therapist(self, mock_col):
+        """Clinician must not prescribe to a patient whose assigned_therapist_id is missing/None."""
+        therapist_user = _make_user(role="physiotherapist")
+        patient_id = str(ObjectId())
+
+        mock_users = _make_mock_col(find_one_val=therapist_user)
+        mock_patients = _make_mock_col(find_one_val={
+            "_id": ObjectId(patient_id),
+            "user_id": ObjectId(),
+            "assigned_therapist_id": None,
+        })
+
+        def col_router(name):
+            if name == "users":
+                return mock_users
+            if name == "patients":
+                return mock_patients
+            return _make_mock_col()
+
+        mock_col.side_effect = col_router
+
+        res = client.post(
+            _ASSIGNMENTS_URL,
+            headers=_auth_header_for(therapist_user),
+            json={
+                "patient_id": patient_id,
+                "exercise_id": "seated-knee-extension",
+                "prescribed_sets": 3,
+                "prescribed_reps": 10,
+            },
+        )
+        assert res.status_code == 403
+
+    @patch("backend.app.database.connection.db_manager.get_collection")
+    def test_prescribe_rejected_when_patient_profile_is_missing(self, mock_col):
+        """Clinician must not bypass authorization when patient profile document is missing."""
+        therapist_user = _make_user(role="therapist")
+        patient_user = _make_user(role="patient")
+
+        mock_users = MagicMock()
+        mock_users.find_one = AsyncMock(side_effect=[therapist_user, patient_user])
+        mock_patients = _make_mock_col(find_one_val=None)
+
+        def col_router(name):
+            if name == "users":
+                return mock_users
+            if name == "patients":
+                return mock_patients
+            return _make_mock_col()
+
+        mock_col.side_effect = col_router
+
+        res = client.post(
+            _ASSIGNMENTS_URL,
+            headers=_auth_header_for(therapist_user),
+            json={
+                "patient_id": str(patient_user["_id"]),
+                "exercise_id": "seated-knee-extension",
+                "prescribed_sets": 3,
+                "prescribed_reps": 10,
+            },
+        )
+        assert res.status_code == 403
+
+    @patch("backend.app.database.connection.db_manager.get_collection")
+    def test_get_patient_prescriptions_rejected_for_other_therapists_patient(self, mock_col):
+        """Clinician must not view prescriptions of a patient assigned to another clinician."""
+        therapist_user = _make_user(role="physiotherapist")
+        other_therapist_id = ObjectId()
+        patient_id = str(ObjectId())
+
+        mock_users = _make_mock_col(find_one_val=therapist_user)
+        mock_patients = _make_mock_col(find_one_val={
+            "_id": ObjectId(patient_id),
+            "user_id": ObjectId(),
+            "assigned_therapist_id": other_therapist_id,
+        })
+        mock_therapists = _make_mock_col(find_one_val=None)
+
+        def col_router(name):
+            if name == "users":
+                return mock_users
+            if name == "patients":
+                return mock_patients
+            if name == "therapists":
+                return mock_therapists
+            return _make_mock_col()
+
+        mock_col.side_effect = col_router
+
+        res = client.get(
+            f"{_ASSIGNMENTS_URL}/patient/{patient_id}",
+            headers=_auth_header_for(therapist_user),
+        )
+        assert res.status_code == 403
+
+    @patch("backend.app.database.connection.db_manager.get_collection")
+    def test_get_prescription_by_id_rejected_when_patient_unassigned(self, mock_col):
+        """Clinician cannot read an assignment if the patient is unassigned or reassigned."""
+        therapist_user = _make_user(role="therapist")
+        assignment_id = str(ObjectId())
+        patient_id = ObjectId()
+
+        mock_users = _make_mock_col(find_one_val=therapist_user)
+        mock_assignments = _make_mock_col(find_one_val={
+            "_id": ObjectId(assignment_id),
+            "therapist_id": therapist_user["_id"],
+            "patient_id": patient_id,
+            "exercise_id": ObjectId(),
+            "status": "active",
+            "prescribed_sets": 3,
+            "prescribed_reps": 10,
+        })
+        mock_patients = _make_mock_col(find_one_val={
+            "_id": patient_id,
+            "user_id": ObjectId(),
+            "assigned_therapist_id": ObjectId(),  # assigned to someone else now
+        })
+        mock_therapists = _make_mock_col(find_one_val=None)
+
+        def col_router(name):
+            if name == "users":
+                return mock_users
+            if name == "exercise_assignments":
+                return mock_assignments
+            if name == "patients":
+                return mock_patients
+            if name == "therapists":
+                return mock_therapists
+            return _make_mock_col()
+
+        mock_col.side_effect = col_router
+
+        res = client.get(
+            f"{_ASSIGNMENTS_URL}/{assignment_id}",
+            headers=_auth_header_for(therapist_user),
+        )
+        assert res.status_code == 403

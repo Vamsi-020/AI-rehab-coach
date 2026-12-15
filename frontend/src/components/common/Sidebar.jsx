@@ -4,19 +4,23 @@ import {
   BarChartIcon,
   DumbbellIcon,
   PlayIcon,
+  ShieldCheckIcon,
   StethoscopeIcon,
-  UserIcon,
 } from './Icons';
 import { useAuth } from '../../context/AuthContext';
+import {
+  getRoleDisplayLabel,
+  isAdminRole,
+  isPatientRole,
+  isPhysioRole,
+} from '../../utils/roles';
 
-const Sidebar = ({ activePage, onNavigate, role = 'patient' }) => {
-  const { user } = useAuth();
+const Sidebar = ({ activePage, onNavigate }) => {
+  const { user, isAuthenticated } = useAuth();
 
-  const patientLinks = [
-    { id: 'patient-dashboard', label: 'Dashboard', icon: ActivityIcon },
-    { id: 'exercises', label: 'Exercise Library', icon: DumbbellIcon },
-    { id: 'session', label: 'Live AI Session', icon: PlayIcon },
-    { id: 'progress', label: 'Recovery Progress', icon: BarChartIcon },
+  const adminLinks = [
+    { id: 'admin-dashboard', label: 'Admin Dashboard', icon: ShieldCheckIcon },
+    { id: 'exercises', label: 'Exercise Catalog', icon: DumbbellIcon },
   ];
 
   const physioLinks = [
@@ -25,14 +29,33 @@ const Sidebar = ({ activePage, onNavigate, role = 'patient' }) => {
     { id: 'progress', label: 'Clinical Analytics', icon: BarChartIcon },
   ];
 
-  const links = role === 'physio' ? physioLinks : patientLinks;
+  const patientLinks = [
+    { id: 'patient-dashboard', label: 'Dashboard', icon: ActivityIcon },
+    { id: 'exercises', label: 'Exercise Library', icon: DumbbellIcon },
+    { id: 'session', label: 'Live AI Session', icon: PlayIcon },
+    { id: 'progress', label: 'Recovery Progress', icon: BarChartIcon },
+  ];
+
+  const publicLinks = [
+    { id: 'exercises', label: 'Exercise Catalog', icon: DumbbellIcon },
+  ];
+
+  const userRole = isAuthenticated ? user?.role : null;
+  let links = publicLinks;
+  if (isAdminRole(userRole)) {
+    links = adminLinks;
+  } else if (isPhysioRole(userRole)) {
+    links = physioLinks;
+  } else if (isPatientRole(userRole)) {
+    links = patientLinks;
+  }
 
   const initials = user?.full_name
     ? user.full_name.split(' ').filter(Boolean).map((p) => p[0]).join('').slice(0, 2).toUpperCase()
-    : (role === 'physio' ? 'DR' : 'AP');
+    : (isAdminRole(userRole) ? 'AD' : isPhysioRole(userRole) ? 'PT' : isPatientRole(userRole) ? 'PA' : 'G');
 
-  const displayName = user?.full_name || (role === 'physio' ? 'Dr. Sarah Jenkins' : 'Alex Parker');
-  const displayRole = user?.role === 'physio' ? 'Lead Physiotherapist' : 'Knee Rehab (Post-Op Wk 4)';
+  const displayName = user?.full_name || 'Guest Visitor';
+  const displayRole = userRole ? getRoleDisplayLabel(userRole) : 'Public Catalog';
 
   return (
     <aside className="sidebar">
@@ -51,7 +74,6 @@ const Sidebar = ({ activePage, onNavigate, role = 'patient' }) => {
         </div>
       </div>
 
-
       {/* Nav groups */}
       <div className="sidebar-nav">
         <div className="sidebar-label">Navigation</div>
@@ -69,17 +91,6 @@ const Sidebar = ({ activePage, onNavigate, role = 'patient' }) => {
             </button>
           );
         })}
-      </div>
-
-      <div style={{ marginTop: 'auto', paddingTop: 16, borderTop: '1px solid var(--border-subtle)' }}>
-        <button
-          className="sidebar-link"
-          onClick={() => onNavigate(role === 'physio' ? 'patient-dashboard' : 'physio-dashboard')}
-          style={{ fontSize: '0.85rem', color: 'var(--primary-700)' }}
-        >
-          <UserIcon size={16} />
-          <span>Switch to {role === 'physio' ? 'Patient View' : 'Physio View'}</span>
-        </button>
       </div>
     </aside>
   );

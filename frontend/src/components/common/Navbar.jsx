@@ -3,6 +3,12 @@ import { HeartPulseIcon, MenuIcon, CloseIcon, UserIcon, LogOutIcon, BellIcon } f
 import Button from './Button';
 import { useAuth } from '../../context/AuthContext';
 import { getNotifications, markNotificationRead } from '../../api/client';
+import {
+  getDefaultDashboardPage,
+  isAdminRole,
+  isPatientRole,
+  isPhysioRole,
+} from '../../utils/roles';
 
 // ─── Notification type → badge style ─────────────────────────────────────────
 
@@ -264,6 +270,11 @@ const Navbar = ({ activePage, onNavigate }) => {
     onNavigate('login');
   };
 
+  const hasRoleAuth = Boolean(isAuthenticated && user?.role);
+  const isAdmin = hasRoleAuth && isAdminRole(user?.role);
+  const isPhysio = hasRoleAuth && isPhysioRole(user?.role);
+  const isPatient = hasRoleAuth && isPatientRole(user?.role);
+
   return (
     <header className="navbar">
       <div className="navbar-container">
@@ -286,30 +297,44 @@ const Navbar = ({ activePage, onNavigate }) => {
           >
             Overview
           </button>
-          <button
-            className={`nav-link ${activePage === 'patient-dashboard' ? 'active' : ''}`}
-            onClick={() => handleNav('patient-dashboard')}
-          >
-            Patient Portal
-          </button>
+          {isPatient && (
+            <button
+              className={`nav-link ${activePage === 'patient-dashboard' ? 'active' : ''}`}
+              onClick={() => handleNav('patient-dashboard')}
+            >
+              Patient Portal
+            </button>
+          )}
           <button
             className={`nav-link ${activePage === 'exercises' || activePage === 'session' ? 'active' : ''}`}
             onClick={() => handleNav('exercises')}
           >
             Exercises &amp; AI
           </button>
-          <button
-            className={`nav-link ${activePage === 'progress' ? 'active' : ''}`}
-            onClick={() => handleNav('progress')}
-          >
-            Progress
-          </button>
-          <button
-            className={`nav-link ${activePage === 'physio-dashboard' ? 'active' : ''}`}
-            onClick={() => handleNav('physio-dashboard')}
-          >
-            Physiotherapist
-          </button>
+          {(isPatient || isPhysio) && (
+            <button
+              className={`nav-link ${activePage === 'progress' ? 'active' : ''}`}
+              onClick={() => handleNav('progress')}
+            >
+              Progress
+            </button>
+          )}
+          {isPhysio && (
+            <button
+              className={`nav-link ${activePage === 'physio-dashboard' ? 'active' : ''}`}
+              onClick={() => handleNav('physio-dashboard')}
+            >
+              Physiotherapist
+            </button>
+          )}
+          {isAdmin && (
+            <button
+              className={`nav-link ${activePage === 'admin-dashboard' ? 'active' : ''}`}
+              onClick={() => handleNav('admin-dashboard')}
+            >
+              Admin Portal
+            </button>
+          )}
         </nav>
 
         {/* Right CTA / Auth buttons */}
@@ -408,7 +433,7 @@ const Navbar = ({ activePage, onNavigate }) => {
                   color: 'var(--primary-700)',
                   border: '1px solid var(--primary-200)',
                 }}
-                onClick={() => handleNav(user?.role === 'physio' ? 'physio-dashboard' : 'patient-dashboard')}
+                onClick={() => handleNav(getDefaultDashboardPage(user?.role))}
                 title={`Logged in as ${user?.email}`}
               >
                 <UserIcon size={16} />

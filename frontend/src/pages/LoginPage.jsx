@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { HeartPulseIcon, UserIcon, StethoscopeIcon, ArrowRightIcon } from '../components/common/Icons';
 import Button from '../components/common/Button';
 import { useAuth } from '../context/AuthContext';
+import { getDefaultDashboardPage } from '../utils/roles';
 
 const LoginPage = ({ onNavigate }) => {
   const { login } = useAuth();
@@ -20,11 +21,7 @@ const LoginPage = ({ onNavigate }) => {
     try {
       const user = await login(email, password);
       // Route based on user's actual role from the server
-      if (user.role === 'therapist' || user.role === 'admin') {
-        onNavigate('physio-dashboard');
-      } else {
-        onNavigate('patient-dashboard');
-      }
+      onNavigate(getDefaultDashboardPage(user?.role));
     } catch (err) {
       setError(err.message || 'Login failed. Please check your credentials.');
     } finally {
@@ -70,9 +67,9 @@ const LoginPage = ({ onNavigate }) => {
           </button>
           <button
             type="button"
-            className={`auth-role-btn ${role === 'physio' ? 'active' : ''}`}
+            className={`auth-role-btn ${role === 'physiotherapist' ? 'active' : ''}`}
             onClick={() => {
-              setRole('physio');
+              setRole('physiotherapist');
               setError('');
             }}
           >
@@ -141,7 +138,7 @@ const LoginPage = ({ onNavigate }) => {
             iconPosition="right"
             disabled={loading}
           >
-            {loading ? 'Signing In…' : `Sign In as ${role === 'physio' ? 'Physiotherapist' : 'Patient'}`}
+            {loading ? 'Signing In…' : `Sign In as ${role === 'physiotherapist' ? 'Physiotherapist' : 'Patient'}`}
           </Button>
         </form>
 

@@ -11,9 +11,16 @@ from jose import JWTError
 from backend.app.core.security import decode_access_token
 from backend.app.database.connection import db_manager
 from backend.app.database.collections import Collections
+from backend.app.models.user import UserRole
 
 # Tells FastAPI where clients obtain tokens (used by OpenAPI docs).
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
+
+CLINICIAN_ROLES = {
+    UserRole.THERAPIST.value,
+    UserRole.PHYSIOTHERAPIST.value,
+    UserRole.ADMIN.value,
+}
 
 
 async def get_current_user(token: str = Depends(oauth2_scheme)) -> dict:
@@ -31,7 +38,8 @@ async def get_current_user(token: str = Depends(oauth2_scheme)) -> dict:
     try:
         payload = decode_access_token(token)
         user_id: str = payload.get("sub")
-        if not user_id:
+        token_type: str = payload.get("type")
+        if not user_id or token_type != "access":
             raise credentials_exception
     except JWTError:
         raise credentials_exception
@@ -63,7 +71,8 @@ async def get_current_active_user(
 
     Raises HTTP 403 if the account has been deactivated.
     """
-    if not current_user.get("is_active", True):
+    user_status = str(current_user.get("status", "active")).strip().lower()
+    if not current_user.get("is_active", True) or user_status in {"inactive", "disabled", "suspended"}:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Account is disabled",
@@ -78,12 +87,27 @@ async def require_clinician_user(
 
     Raises HTTP 403 if the user is a patient or other unauthorized role.
     """
-    role = str(current_user.get("role", "")).lower()
-    allowed_roles = {"therapist", "physiotherapist", "admin"}
-    if role not in allowed_roles:
+    role = str(current_user.get("role", "")).strip().lower()
+    if role not in CLINICIAN_ROLES:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access forbidden: Clinician role required",
+        )
+    return current_user
+
+
+async def require_admin_user(
+    current_user: dict = Depends(get_current_active_user),
+) -> dict:
+    """Ensure the authenticated user has the administrator role.
+
+    Raises HTTP 403 if the user is not an active administrator.
+    """
+    role = str(current_user.get("role", "")).strip().lower()
+    if role != UserRole.ADMIN.value:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access forbidden: Administrator role required",
         )
     return current_user
 

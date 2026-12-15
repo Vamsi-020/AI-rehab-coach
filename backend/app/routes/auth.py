@@ -8,15 +8,21 @@ Routes:
 
 from fastapi import APIRouter, Depends, status
 
-from backend.app.core.dependencies import get_current_active_user
+from backend.app.core.dependencies import get_current_active_user, require_admin_user
 from backend.app.schemas.auth import (
+    AdminUserCreateRequest,
     LoginRequest,
     RegisterRequest,
     RegisterResponse,
     TokenResponse,
     UserResponse,
 )
-from backend.app.services.auth_service import login_user, register_user, _user_doc_to_response
+from backend.app.services.auth_service import (
+    _user_doc_to_response,
+    create_privileged_user,
+    login_user,
+    register_user,
+)
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
@@ -25,18 +31,42 @@ router = APIRouter(prefix="/auth", tags=["Authentication"])
     "/register",
     response_model=RegisterResponse,
     status_code=status.HTTP_201_CREATED,
-    summary="Register a new user account",
+    summary="Register a new patient account",
 )
 async def register(payload: RegisterRequest) -> RegisterResponse:
-    """Register a new user.
+    """Register a new patient account via public self-registration.
 
     - Validates email format and password length.
+    - Rejects privileged roles (admin, therapist, physiotherapist) with HTTP 403.
     - Rejects duplicate email addresses.
     - Stores only the bcrypt hash of the password.
     - Returns a safe user representation (no password fields).
     """
     user = await register_user(payload)
     return RegisterResponse(message="Registration successful", user=user)
+
+
+@router.post(
+    "/admin/users",
+    response_model=RegisterResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Provision a user account (Admin only)",
+)
+async def admin_create_user(
+    payload: AdminUserCreateRequest,
+    current_admin: dict = Depends(require_admin_user),
+) -> RegisterResponse:
+    """Provision a privileged or standard user account.
+
+    - Requires an authenticated active administrator account.
+    - Allows creating physiotherapist, therapist, admin, or patient accounts.
+    - Returns a safe user representation without password fields.
+    """
+    user = await create_privileged_user(
+        payload=payload,
+        created_by_admin_id=str(current_admin["_id"]),
+    )
+    return RegisterResponse(message="Account provisioned successfully", user=user)
 
 
 @router.post(

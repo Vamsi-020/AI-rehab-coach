@@ -16,7 +16,13 @@ from backend.app.core.security import create_access_token, hash_password, verify
 from backend.app.database.collections import Collections
 from backend.app.database.connection import db_manager
 from backend.app.models.user import UserRole, UserStatus
-from backend.app.schemas.auth import LoginRequest, RegisterRequest, TokenResponse, UserResponse
+from backend.app.schemas.auth import (
+    AdminUserCreateRequest,
+    LoginRequest,
+    RegisterRequest,
+    TokenResponse,
+    UserResponse,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -57,41 +63,32 @@ def _require_collection():
 # Service functions
 # ---------------------------------------------------------------------------
 
-async def register_user(payload: RegisterRequest) -> UserResponse:
-    """Register a new user.
-
-    Steps:
-    1. Check that the email is not already registered.
-    2. Hash the password with bcrypt (never stored as plain text).
-    3. Persist the user document to MongoDB.
-    4. Return :class:`UserResponse` (hashed_password is excluded).
-
-    Raises:
-        HTTP 409  — email already taken.
-        HTTP 503  — database unavailable.
-    """
+async def _create_user_account(
+    *,
+    email: str,
+    full_name: str,
+    password: str,
+    role: UserRole,
+) -> dict:
+    """Persist a new user document with bcrypt hashing and duplicate-email protection."""
     collection = _require_collection()
 
-    # 1. Duplicate check
-    existing = await collection.find_one({"email": payload.email})
+    existing = await collection.find_one({"email": email})
     if existing is not None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="An account with that email address already exists.",
         )
 
-    # 2. Hash password — plain text is discarded immediately after hashing
-    password_hash = hash_password(payload.password)
-
-    # 3. Build the document
+    password_hash = hash_password(password)
     now = datetime.utcnow()
     user_doc = {
         "_id": ObjectId(),
-        "email": payload.email,
-        "full_name": payload.full_name,
-        "name": payload.full_name,
-        "hashed_password": password_hash,   # bcrypt hash only
-        "role": payload.role.value if payload.role else UserRole.PATIENT.value,
+        "email": email,
+        "full_name": full_name,
+        "name": full_name,
+        "hashed_password": password_hash,
+        "role": role.value,
         "status": UserStatus.ACTIVE.value,
         "is_active": True,
         "avatar_url": None,
@@ -99,17 +96,57 @@ async def register_user(payload: RegisterRequest) -> UserResponse:
         "updated_at": now,
     }
 
-
     try:
         await collection.insert_one(user_doc)
-        logger.info(f"New user registered: id={user_doc['_id']}, role={user_doc['role']}")
     except DuplicateKeyError:
-        # Handles a race condition where two identical registrations arrive simultaneously
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="An account with that email address already exists.",
         )
 
+    return user_doc
+
+
+async def register_user(payload: RegisterRequest) -> UserResponse:
+    """Register a new patient user via public self-registration.
+
+    Public registration strictly enforces the 'patient' role and rejects
+    attempts to self-register as admin, therapist, or physiotherapist.
+    """
+    if payload.role is not None and payload.role != UserRole.PATIENT:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Public registration is restricted to patient accounts. "
+                "Clinician and administrator accounts must be provisioned by an administrator."
+            ),
+        )
+
+    user_doc = await _create_user_account(
+        email=payload.email,
+        full_name=payload.full_name,
+        password=payload.password,
+        role=UserRole.PATIENT,
+    )
+    logger.info(f"New patient user registered: id={user_doc['_id']}, role={user_doc['role']}")
+    return _user_doc_to_response(user_doc)
+
+
+async def create_privileged_user(
+    payload: AdminUserCreateRequest,
+    created_by_admin_id: str,
+) -> UserResponse:
+    """Create a user account (including privileged clinician/admin roles) by an admin."""
+    user_doc = await _create_user_account(
+        email=payload.email,
+        full_name=payload.full_name,
+        password=payload.password,
+        role=payload.role,
+    )
+    logger.info(
+        f"Privileged user provisioned by admin={created_by_admin_id}: "
+        f"id={user_doc['_id']}, role={user_doc['role']}"
+    )
     return _user_doc_to_response(user_doc)
 
 
@@ -147,7 +184,8 @@ async def login_user(payload: LoginRequest) -> TokenResponse:
         raise invalid_credentials
 
     # 3. Account status check
-    if not user_doc.get("is_active", True):
+    user_status = str(user_doc.get("status", "active")).strip().lower()
+    if not user_doc.get("is_active", True) or user_status in {"inactive", "disabled", "suspended"}:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="This account has been deactivated.",
@@ -155,12 +193,13 @@ async def login_user(payload: LoginRequest) -> TokenResponse:
 
     # 4. Issue JWT
     user_id = str(user_doc["_id"])
+    role_value = str(user_doc.get("role", UserRole.PATIENT.value)).strip().lower()
     token = create_access_token(
         subject=user_id,
-        extra_claims={"role": user_doc["role"], "email": user_doc["email"]},
+        extra_claims={"role": role_value, "email": user_doc["email"]},
     )
 
-    logger.info(f"User logged in: id={user_id}, role={user_doc['role']}")
+    logger.info(f"User logged in: id={user_id}, role={role_value}")
 
     return TokenResponse(
         access_token=token,

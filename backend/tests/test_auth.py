@@ -203,11 +203,12 @@ class TestRegisterEndpoint:
         assert "hashed_password" not in body
         assert "$2b$" not in body  # bcrypt hash prefix
 
-    def test_registration_with_physiotherapist_role(self):
-        """Registering with physiotherapist role is accepted and returned."""
+    @pytest.mark.parametrize("privileged_role", ["admin", "therapist", "physiotherapist"])
+    def test_public_registration_rejects_privileged_roles(self, privileged_role):
+        """Public registration must reject admin, therapist, and physiotherapist roles."""
         mock_col = MagicMock()
         mock_col.find_one = AsyncMock(return_value=None)
-        mock_col.insert_one = AsyncMock(return_value=MagicMock(inserted_id="fake_pt"))
+        mock_col.insert_one = AsyncMock(return_value=MagicMock())
 
         with patch(
             "backend.app.services.auth_service._require_collection",
@@ -216,18 +217,95 @@ class TestRegisterEndpoint:
             resp = client.post(
                 _REGISTER_URL,
                 json={
-                    "name": "Dr. Sarah",
+                    "name": "Privileged Attempt",
+                    "email": f"{privileged_role}@rehab.com",
+                    "password": "SecurePassword99!",
+                    "role": privileged_role,
+                },
+            )
+
+        assert resp.status_code == 403
+        mock_col.insert_one.assert_not_awaited()
+
+
+class TestAdminUserProvisioning:
+    """POST /api/v1/auth/admin/users"""
+
+    _ADMIN_USERS_URL = "/api/v1/auth/admin/users"
+
+    def test_admin_create_user_requires_authentication(self):
+        resp = client.post(
+            self._ADMIN_USERS_URL,
+            json={
+                "full_name": "Dr. Sarah",
+                "email": "sarah.physio@rehab.com",
+                "password": "SecurePassword99!",
+                "role": "physiotherapist",
+            },
+        )
+        assert resp.status_code == 401
+
+    @pytest.mark.parametrize("caller_role", ["patient", "therapist", "physiotherapist"])
+    def test_admin_create_user_rejects_non_admin(self, caller_role):
+        caller_doc = _make_db_user_doc(email=f"{caller_role}@rehab.com")
+        caller_doc["role"] = caller_role
+        token = create_access_token(subject=str(caller_doc["_id"]))
+
+        mock_col = MagicMock()
+        mock_col.find_one = AsyncMock(return_value=caller_doc)
+
+        with patch(
+            "backend.app.core.dependencies.db_manager.get_collection",
+            return_value=mock_col,
+        ):
+            resp = client.post(
+                self._ADMIN_USERS_URL,
+                headers={"Authorization": f"Bearer {token}"},
+                json={
+                    "full_name": "Dr. Sarah",
                     "email": "sarah.physio@rehab.com",
                     "password": "SecurePassword99!",
                     "role": "physiotherapist",
                 },
             )
 
+        assert resp.status_code == 403
+
+    @pytest.mark.parametrize("target_role", ["physiotherapist", "therapist", "admin"])
+    def test_admin_can_provision_privileged_user(self, target_role):
+        admin_doc = _make_db_user_doc(email="admin@rehab.com")
+        admin_doc["role"] = "admin"
+        token = create_access_token(subject=str(admin_doc["_id"]))
+
+        mock_dep_col = MagicMock()
+        mock_dep_col.find_one = AsyncMock(return_value=admin_doc)
+
+        mock_svc_col = MagicMock()
+        mock_svc_col.find_one = AsyncMock(return_value=None)
+        mock_svc_col.insert_one = AsyncMock(return_value=MagicMock(inserted_id="new_id"))
+
+        with patch(
+            "backend.app.core.dependencies.db_manager.get_collection",
+            return_value=mock_dep_col,
+        ), patch(
+            "backend.app.services.auth_service._require_collection",
+            return_value=mock_svc_col,
+        ):
+            resp = client.post(
+                self._ADMIN_USERS_URL,
+                headers={"Authorization": f"Bearer {token}"},
+                json={
+                    "full_name": "Dr. Sarah",
+                    "email": f"new.{target_role}@rehab.com",
+                    "password": "SecurePassword99!",
+                    "role": target_role,
+                },
+            )
+
         assert resp.status_code == 201
         data = resp.json()
-        assert data["user"]["role"] == "physiotherapist"
-        assert data["user"]["name"] == "Dr. Sarah"
-        assert data["user"]["full_name"] == "Dr. Sarah"
+        assert data["user"]["role"] == target_role
+        assert "hashed_password" not in str(data)
 
 
 

@@ -289,3 +289,105 @@ export async function markNotificationRead(notificationId) {
     method: 'PATCH',
   });
 }
+
+// ---------------------------------------------------------------------------
+// Step 2 — Administrator Portal
+// ---------------------------------------------------------------------------
+
+/**
+ * Retrieve clinic-wide overview counts and recent activity.
+ * @returns {Promise<object>} AdminOverviewResponse
+ */
+export async function getAdminOverview() {
+  return apiFetch('/admin/overview');
+}
+
+/**
+ * Retrieve recent clinic and user activity records.
+ * @param {number} [limit=20]
+ * @returns {Promise<object>} AdminActivityResponse
+ */
+export async function getAdminActivity(limit = 20) {
+  return apiFetch(`/admin/activity?limit=${encodeURIComponent(String(limit))}`);
+}
+
+/**
+ * List users with pagination and filtering.
+ * @param {{ page?: number, pageSize?: number, role?: string|null, isActive?: boolean|null, search?: string|null }} opts
+ * @returns {Promise<object>} AdminUserListResponse
+ */
+export async function getAdminUsers({
+  page = 1,
+  pageSize = 20,
+  role = null,
+  isActive = null,
+  search = null,
+} = {}) {
+  const params = new URLSearchParams({
+    page: String(page),
+    page_size: String(pageSize),
+  });
+  if (role) params.set('role', role);
+  if (typeof isActive === 'boolean') params.set('is_active', String(isActive));
+  if (search && search.trim()) params.set('search', search.trim());
+  return apiFetch(`/admin/users?${params.toString()}`);
+}
+
+/**
+ * Provision a new user account (patient, physiotherapist, therapist, or admin).
+ * Uses the admin-protected /auth/admin/users endpoint.
+ * @param {{ full_name: string, email: string, password: string, role: string }} payload
+ * @returns {Promise<object>} RegisterResponse
+ */
+export async function createAdminUser(payload) {
+  return apiFetch('/auth/admin/users', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+/**
+ * Safely update permitted user details or account status.
+ * @param {string} userId
+ * @param {{ full_name?: string, is_active?: boolean, status?: string }} payload
+ * @returns {Promise<object>} UserResponse
+ */
+export async function updateAdminUser(userId, payload) {
+  return apiFetch(`/admin/users/${encodeURIComponent(userId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}
+
+/**
+ * List patient accounts and profiles.
+ * @param {string|null} [search=null]
+ * @returns {Promise<object>} AdminPatientListResponse
+ */
+export async function getAdminPatients(search = null) {
+  const query = search && search.trim() ? `?search=${encodeURIComponent(search.trim())}` : '';
+  return apiFetch(`/admin/patients${query}`);
+}
+
+/**
+ * List physiotherapist and therapist accounts.
+ * @param {string|null} [search=null]
+ * @returns {Promise<object>} AdminTherapistListResponse
+ */
+export async function getAdminTherapists(search = null) {
+  const query = search && search.trim() ? `?search=${encodeURIComponent(search.trim())}` : '';
+  return apiFetch(`/admin/therapists${query}`);
+}
+
+/**
+ * Assign a patient to a valid active physiotherapist/therapist.
+ * @param {string} patientId
+ * @param {{ therapist_user_id: string, injury_condition?: string, protocol_stage?: string }} payload
+ * @returns {Promise<object>} AdminPatientItem
+ */
+export async function assignPatientToTherapist(patientId, payload) {
+  return apiFetch(`/admin/patients/${encodeURIComponent(patientId)}/assign`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}

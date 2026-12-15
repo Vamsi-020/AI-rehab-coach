@@ -101,48 +101,100 @@ def _assignment_doc_to_response(doc: Dict[str, Any], exercise_doc: Optional[Dict
     )
 
 
+async def _get_allowed_therapist_ids(therapist_user_id: str) -> set[str]:
+    """Return the set of valid therapist identifiers (users._id and therapists._id)."""
+    allowed = {therapist_user_id}
+    therapists_col = _get_col(Collections.THERAPISTS)
+    t_filters: List[Dict[str, Any]] = [{"user_id": therapist_user_id}]
+    if ObjectId.is_valid(therapist_user_id):
+        t_filters.insert(0, {"user_id": ObjectId(therapist_user_id)})
+    t_doc = await therapists_col.find_one({"$or": t_filters})
+    if t_doc and t_doc.get("_id"):
+        allowed.add(str(t_doc["_id"]))
+    return allowed
+
+
 async def _verify_patient_belongs_to_therapist(therapist_user_id: str, patient_id_str: str) -> Dict[str, Any]:
-    """Verify that patient exists and is assigned to the authenticated clinician.
+    """Verify that patient profile exists and is strictly assigned to the authenticated clinician.
 
     Supports patient_id as either patients._id or users._id.
+    Never bypasses authorization when a patient profile or therapist assignment is missing.
     """
+    if not patient_id_str or not str(patient_id_str).strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid patient identifier.",
+        )
+
     patients_col = _get_col(Collections.PATIENTS)
     users_col = _get_col(Collections.USERS)
 
-    query = {}
+    patient_filters: List[Dict[str, Any]] = [{"user_id": patient_id_str}]
     if ObjectId.is_valid(patient_id_str):
-        query = {"$or": [{"_id": ObjectId(patient_id_str)}, {"user_id": ObjectId(patient_id_str)}]}
-    else:
-        query = {"user_id": patient_id_str}
+        oid = ObjectId(patient_id_str)
+        patient_filters.insert(0, {"_id": oid})
+        patient_filters.append({"user_id": oid})
 
-    patient_doc = await patients_col.find_one(query)
+    patient_doc = await patients_col.find_one({"$or": patient_filters})
 
-    user_query = {}
-    if ObjectId.is_valid(patient_id_str):
-        user_query = {"_id": ObjectId(patient_id_str)}
-    user_doc = await users_col.find_one(user_query) if user_query else None
-
-    if not patient_doc and not user_doc:
+    if not patient_doc:
+        user_doc = None
+        if ObjectId.is_valid(patient_id_str):
+            user_doc = await users_col.find_one({"_id": ObjectId(patient_id_str)})
+        if not user_doc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Patient record '{patient_id_str}' not found.",
+            )
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Patient record '{patient_id_str}' not found.",
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access forbidden: Patient profile or clinician assignment is missing.",
         )
 
-    # Check clinician assignment if patient_doc has assigned_therapist_id
-    if patient_doc and patient_doc.get("assigned_therapist_id"):
-        assigned = str(patient_doc["assigned_therapist_id"])
-        if assigned != therapist_user_id:
-            therapists_col = _get_col(Collections.THERAPISTS)
-            t_doc = await therapists_col.find_one({"user_id": ObjectId(therapist_user_id)}) if ObjectId.is_valid(therapist_user_id) else None
-            t_id = str(t_doc["_id"]) if t_doc else None
+    assigned_raw = patient_doc.get("assigned_therapist_id")
+    if not assigned_raw:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access forbidden: This patient is not assigned to any clinician.",
+        )
 
-            if assigned != t_id:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Access forbidden: This patient is not assigned to your clinical roster.",
-                )
+    allowed_therapist_ids = await _get_allowed_therapist_ids(therapist_user_id)
+    if str(assigned_raw) not in allowed_therapist_ids:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access forbidden: This patient is not assigned to your clinical roster.",
+        )
 
-    return patient_doc or {"user_id": user_doc["_id"]}
+    return patient_doc
+
+
+async def _verify_clinician_assignment_access(
+    therapist_user_id: str,
+    assignment_doc: Dict[str, Any],
+    forbidden_detail: str,
+) -> None:
+    """Verify clinician owns the prescription AND the patient is currently assigned to them."""
+    therapist_id_raw = assignment_doc.get("therapist_id")
+    if not therapist_id_raw:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=forbidden_detail,
+        )
+
+    allowed_therapist_ids = await _get_allowed_therapist_ids(therapist_user_id)
+    if str(therapist_id_raw) not in allowed_therapist_ids:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=forbidden_detail,
+        )
+
+    patient_id_raw = assignment_doc.get("patient_id")
+    if not patient_id_raw:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access forbidden: Assignment has no linked patient.",
+        )
+    await _verify_patient_belongs_to_therapist(therapist_user_id, str(patient_id_raw))
 
 
 
@@ -325,13 +377,23 @@ async def create_prescription(therapist_user_id: str, payload: AssignmentCreateR
 
 
 async def get_prescriptions_for_patient(therapist_user_id: str, patient_id: str) -> List[AssignmentResponse]:
-    """Retrieve all exercise prescriptions for a specific patient."""
-    await _verify_patient_belongs_to_therapist(therapist_user_id, patient_id)
+    """Retrieve all exercise prescriptions for a specific assigned patient."""
+    patient_doc = await _verify_patient_belongs_to_therapist(therapist_user_id, patient_id)
 
     col = _get_col(Collections.EXERCISE_ASSIGNMENTS)
-    p_query = {"$or": [{"patient_id": patient_id}]}
+    id_variants: list = [patient_id]
     if ObjectId.is_valid(patient_id):
-        p_query["$or"].append({"patient_id": ObjectId(patient_id)})
+        id_variants.append(ObjectId(patient_id))
+    for key in ("_id", "user_id"):
+        val = patient_doc.get(key)
+        if val is not None:
+            if val not in id_variants:
+                id_variants.append(val)
+            val_str = str(val)
+            if val_str not in id_variants:
+                id_variants.append(val_str)
+
+    p_query = {"patient_id": {"$in": id_variants}}
 
     cursor = col.find(p_query).sort("created_at", -1)
     docs = await cursor.to_list(length=100)
@@ -351,7 +413,7 @@ async def get_prescriptions_for_patient(therapist_user_id: str, patient_id: str)
 
 
 async def get_prescription_by_id(therapist_user_id: str, assignment_id: str) -> AssignmentResponse:
-    """Retrieve a single assignment ensuring clinician authorization."""
+    """Retrieve a single assignment ensuring clinician and patient ownership."""
     if not ObjectId.is_valid(assignment_id):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -366,18 +428,11 @@ async def get_prescription_by_id(therapist_user_id: str, assignment_id: str) -> 
             detail="Exercise assignment not found.",
         )
 
-    # Verify authorization
-    t_id_str = str(doc.get("therapist_id"))
-    if t_id_str != therapist_user_id:
-        therapists_col = _get_col(Collections.THERAPISTS)
-        t_doc = await therapists_col.find_one({"user_id": ObjectId(therapist_user_id)}) if ObjectId.is_valid(therapist_user_id) else None
-        t_doc_id = str(t_doc["_id"]) if t_doc else None
-
-        if t_id_str != t_doc_id:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Access forbidden: You are not authorized to view this prescription.",
-            )
+    await _verify_clinician_assignment_access(
+        therapist_user_id=therapist_user_id,
+        assignment_doc=doc,
+        forbidden_detail="Access forbidden: You are not authorized to view this prescription.",
+    )
 
     ex_col = _get_col(Collections.EXERCISES)
     ex_doc = await ex_col.find_one({"_id": doc["exercise_id"]}) if ObjectId.is_valid(str(doc.get("exercise_id"))) else None
@@ -404,17 +459,11 @@ async def update_prescription(
             detail="Exercise assignment not found.",
         )
 
-    t_id_str = str(doc.get("therapist_id"))
-    if t_id_str != therapist_user_id:
-        therapists_col = _get_col(Collections.THERAPISTS)
-        t_doc = await therapists_col.find_one({"user_id": ObjectId(therapist_user_id)}) if ObjectId.is_valid(therapist_user_id) else None
-        t_doc_id = str(t_doc["_id"]) if t_doc else None
-
-        if t_id_str != t_doc_id:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Access forbidden: You cannot modify another clinician's prescription.",
-            )
+    await _verify_clinician_assignment_access(
+        therapist_user_id=therapist_user_id,
+        assignment_doc=doc,
+        forbidden_detail="Access forbidden: You cannot modify another clinician's prescription.",
+    )
 
 
     update_fields: Dict[str, Any] = {"updated_at": datetime.utcnow()}

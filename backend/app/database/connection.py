@@ -1,10 +1,22 @@
 """Asynchronous MongoDB connection manager using Motor."""
 
+import re
 from typing import Any, Dict, Optional
 import motor.motor_asyncio
 from pymongo.errors import ConnectionFailure, ServerSelectionTimeoutError
 from backend.app.core.config import settings
 from backend.app.core.logging import logger
+
+_URI_CREDS_RE = re.compile(r"(mongodb(?:\+srv)?://)([^:@\s]+):([^@\s]+)@", re.IGNORECASE)
+
+
+def sanitize_connection_error(exc: Exception) -> str:
+    """Return a safe, credential-free error description for database exceptions."""
+    raw = str(exc) if exc else type(exc).__name__
+    if settings.MONGODB_URI and settings.MONGODB_URI in raw:
+        raw = raw.replace(settings.MONGODB_URI, "<redacted-mongodb-uri>")
+    raw = _URI_CREDS_RE.sub(r"\1***:***@", raw)
+    return f"{type(exc).__name__}: {raw}" if raw else type(exc).__name__
 
 
 class MongoDBManager:
@@ -46,12 +58,13 @@ class MongoDBManager:
                 from backend.app.database.indexes import init_indexes
                 await init_indexes(self.db)
             except Exception as index_exc:
-                logger.warning(f"Index initialization encountered an error: {str(index_exc)}")
+                logger.warning(f"Index initialization encountered an error: {sanitize_connection_error(index_exc)}")
         except (ConnectionFailure, ServerSelectionTimeoutError, Exception) as exc:
             self.is_connected = False
+            safe_reason = sanitize_connection_error(exc)
             logger.warning(
-                f"MongoDB connection check failed or server unreachable at '{settings.MONGODB_URI}'. "
-                f"Reason: {str(exc)}. The application will continue running in offline/degraded database mode."
+                f"MongoDB connection check failed or server unreachable for database '{settings.MONGODB_DB_NAME}'. "
+                f"Reason: {safe_reason}. The application will continue running in offline/degraded database mode."
             )
 
 
@@ -100,7 +113,7 @@ class MongoDBManager:
             return {
                 "status": "disconnected",
                 "database": settings.MONGODB_DB_NAME,
-                "details": f"Ping failed: {str(exc)}",
+                "details": f"Ping failed ({sanitize_connection_error(exc)})",
             }
 
 

@@ -9,6 +9,7 @@ from backend.app.routes import progress
 from backend.app.routes import therapists
 from backend.app.routes import assignments
 from backend.app.routes import notifications
+from backend.app.routes import admin
 
 api_v1_router = APIRouter()
 
@@ -21,4 +22,5 @@ api_v1_router.include_router(progress.router)
 api_v1_router.include_router(therapists.router)
 api_v1_router.include_router(assignments.router)
 api_v1_router.include_router(notifications.router)
+api_v1_router.include_router(admin.router)
 

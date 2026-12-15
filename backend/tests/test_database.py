@@ -212,3 +212,63 @@ async def test_init_indexes_none_db():
     res = await init_indexes(None)
     assert res == {}
 
+
+def test_sanitize_connection_error_redacts_credentials():
+    """Connection error sanitization must strip MongoDB URIs and credentials."""
+    from backend.app.core.config import settings
+    from backend.app.database.connection import sanitize_connection_error
+
+    secret_uri = "mongodb+srv://dbuser:SuperSecretPass123@cluster0.example.mongodb.net/ai_rehab_coach"
+    exc = Exception(f"Failed connecting to {secret_uri} and {settings.MONGODB_URI}")
+    sanitized = sanitize_connection_error(exc)
+
+    assert "dbuser" not in sanitized
+    assert "SuperSecretPass123" not in sanitized
+    assert "***:***" in sanitized
+    if settings.MONGODB_URI:
+        assert settings.MONGODB_URI not in sanitized
+
+
+@pytest.mark.anyio
+async def test_connect_failure_never_logs_mongodb_uri(monkeypatch, caplog):
+    """MongoDBManager.connect must not log MONGODB_URI or credentials on failure."""
+    import logging
+    from backend.app.core import config
+
+    secret_uri = "mongodb+srv://secretuser:secretpass99@fakecluster.mongodb.net/db"
+    monkeypatch.setattr(config.settings, "MONGODB_URI", secret_uri)
+
+    manager = MongoDBManager()
+    with caplog.at_level(logging.WARNING, logger="ai_rehab_coach"):
+        await manager.connect()
+        await manager.disconnect()
+
+    combined_logs = " ".join(record.getMessage() for record in caplog.records)
+    assert secret_uri not in combined_logs
+    assert "secretuser" not in combined_logs
+    assert "secretpass99" not in combined_logs
+    assert manager.is_connected is False
+
+
+@pytest.mark.anyio
+async def test_seed_exercises_avoids_duplicate_seeding(monkeypatch):
+    """seed_exercises.seed skips existing exercises without duplicating or deleting."""
+    from unittest.mock import AsyncMock, MagicMock
+    from backend.app.scripts import seed_exercises
+
+    mock_col = MagicMock()
+    # Pretend all exercises already exist
+    mock_col.find_one = AsyncMock(return_value={"_id": ObjectId(), "slug": "existing"})
+    mock_col.update_one = AsyncMock()
+    mock_col.delete_many = AsyncMock()
+
+    monkeypatch.setattr(seed_exercises.db_manager, "connect", AsyncMock())
+    monkeypatch.setattr(seed_exercises.db_manager, "disconnect", AsyncMock())
+    monkeypatch.setattr(seed_exercises.db_manager, "get_collection", MagicMock(return_value=mock_col))
+
+    await seed_exercises.seed()
+
+    assert mock_col.find_one.await_count == len(seed_exercises.EXERCISES)
+    mock_col.update_one.assert_not_awaited()
+    mock_col.delete_many.assert_not_awaited()
+

@@ -32,7 +32,7 @@ class RegisterRequest(BaseModel):
     )
     role: Optional[UserRole] = Field(
         default=UserRole.PATIENT,
-        description="Requested role — defaults to 'patient'",
+        description="Public registration only permits 'patient' accounts",
     )
 
     @model_validator(mode="before")
@@ -49,6 +49,41 @@ class RegisterRequest(BaseModel):
     @classmethod
     def normalise_email(cls, v: str) -> str:
         """Lowercase and strip whitespace from the email before validation."""
+        return v.strip().lower()
+
+    @field_validator("full_name", mode="before")
+    @classmethod
+    def strip_name(cls, v: str) -> str:
+        return v.strip()
+
+
+class AdminUserCreateRequest(BaseModel):
+    """Body schema for POST /api/v1/auth/admin/users (admin-provisioned accounts)."""
+
+    full_name: str = Field(..., min_length=2, max_length=100, description="User's full name")
+    name: Optional[str] = Field(default=None, min_length=2, max_length=100, description="Optional alias for full_name")
+    email: EmailStr = Field(..., description="Valid email address")
+    password: str = Field(
+        ...,
+        min_length=8,
+        max_length=128,
+        description="Password (min 8 characters)",
+    )
+    role: UserRole = Field(..., description="Provisioned role (patient, physiotherapist, therapist, or admin)")
+
+    @model_validator(mode="before")
+    @classmethod
+    def sync_name_fields(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            name_val = data.get("full_name") or data.get("name")
+            if name_val:
+                data["full_name"] = name_val
+                data["name"] = name_val
+        return data
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def normalise_email(cls, v: str) -> str:
         return v.strip().lower()
 
     @field_validator("full_name", mode="before")

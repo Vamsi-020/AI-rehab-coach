@@ -23,6 +23,8 @@ const suites = [
   'progress_analytics.test.js',
   'physio_dashboard.test.js',
   'patient_routine_notifications.test.js',
+  'role_handling.test.js',
+  'admin_dashboard.test.js',
 ];
 
 
