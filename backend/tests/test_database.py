@@ -12,6 +12,11 @@ from backend.app.database.collections import (
     REHABILITATION_SESSIONS_COLLECTION,
     PROGRESS_RECORDS_COLLECTION,
     NOTIFICATIONS_COLLECTION,
+    NOTIFICATION_PREFERENCES_COLLECTION,
+    APPOINTMENTS_COLLECTION,
+    INVOICES_COLLECTION,
+    PAYMENTS_COLLECTION,
+    CLINIC_SETTINGS_COLLECTION,
 )
 from backend.app.database.connection import MongoDBManager
 from backend.app.models import (
@@ -34,8 +39,8 @@ from backend.app.models import (
 
 
 def test_collection_constants():
-    """Verify all 8 expected database collection names are defined."""
-    assert len(ALL_COLLECTIONS) == 8
+    """Verify all 13 expected database collection names are defined."""
+    assert len(ALL_COLLECTIONS) == 13
     assert USERS_COLLECTION == "users"
     assert PATIENTS_COLLECTION == "patients"
     assert THERAPISTS_COLLECTION == "therapists"
@@ -44,6 +49,11 @@ def test_collection_constants():
     assert REHABILITATION_SESSIONS_COLLECTION == "rehabilitation_sessions"
     assert PROGRESS_RECORDS_COLLECTION == "progress_records"
     assert NOTIFICATIONS_COLLECTION == "notifications"
+    assert NOTIFICATION_PREFERENCES_COLLECTION == "notification_preferences"
+    assert APPOINTMENTS_COLLECTION == "appointments"
+    assert INVOICES_COLLECTION == "invoices"
+    assert PAYMENTS_COLLECTION == "payments"
+    assert CLINIC_SETTINGS_COLLECTION == "clinic_settings"
 
 
 def test_user_model_serialization():
@@ -193,6 +203,10 @@ def test_index_definitions():
     assert Collections.REHABILITATION_SESSIONS in INDEX_DEFINITIONS
     assert Collections.PROGRESS_RECORDS in INDEX_DEFINITIONS
     assert Collections.NOTIFICATIONS in INDEX_DEFINITIONS
+    assert Collections.APPOINTMENTS in INDEX_DEFINITIONS
+    assert Collections.INVOICES in INDEX_DEFINITIONS
+    assert Collections.PAYMENTS in INDEX_DEFINITIONS
+    assert Collections.CLINIC_SETTINGS in INDEX_DEFINITIONS
 
     # Users email index must be unique
     user_indexes = INDEX_DEFINITIONS[Collections.USERS]
@@ -216,17 +230,18 @@ async def test_init_indexes_none_db():
 def test_sanitize_connection_error_redacts_credentials():
     """Connection error sanitization must strip MongoDB URIs and credentials."""
     from backend.app.core.config import settings
-    from backend.app.database.connection import sanitize_connection_error
+    from backend.app.database.connection import _extract_safe_host, sanitize_connection_error
 
-    secret_uri = "mongodb+srv://dbuser:SuperSecretPass123@cluster0.example.mongodb.net/ai_rehab_coach"
+    secret_uri = "mongodb+srv://dbuser:Super@SecretPass123@cluster0.example.mongodb.net/ai_rehab_coach"
     exc = Exception(f"Failed connecting to {secret_uri} and {settings.MONGODB_URI}")
     sanitized = sanitize_connection_error(exc)
 
     assert "dbuser" not in sanitized
-    assert "SuperSecretPass123" not in sanitized
+    assert "Super@SecretPass123" not in sanitized
     assert "***:***" in sanitized
     if settings.MONGODB_URI:
         assert settings.MONGODB_URI not in sanitized
+    assert _extract_safe_host(secret_uri) == "cluster0.example.mongodb.net"
 
 
 @pytest.mark.anyio

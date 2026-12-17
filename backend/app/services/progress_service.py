@@ -12,6 +12,12 @@ from backend.app.database.collections import Collections
 from backend.app.database.connection import db_manager
 from backend.app.schemas.progress import ProgressSummaryResponse
 from backend.app.schemas.session import SessionResponse
+from backend.app.services.analytics_service import (
+    _has_valid_measured_accuracy,
+    _has_valid_measured_angle,
+    _is_active_catalog_session,
+    _resolve_patient_id_variants_and_profile,
+)
 from backend.app.services.session_service import _session_doc_to_response
 
 
@@ -48,15 +54,18 @@ async def get_progress_summary(patient_id: str) -> ProgressSummaryResponse:
     - ``recent_sessions``         — last 5 sessions for the history table
     """
     collection = _require_collection()
+    id_variants, _ = await _resolve_patient_id_variants_and_profile(patient_id)
 
     # Fetch all sessions for this patient (sorted newest-first)
-    cursor = collection.find({"patient_id": patient_id}).sort("created_at", -1)
+    cursor = collection.find({"patient_id": {"$in": id_variants}}).sort("created_at", -1)
     all_docs = await cursor.to_list(length=1000)
 
-    session_count = len(all_docs)
+    active_docs = [d for d in all_docs if _is_active_catalog_session(d)]
+    workout_docs = [d for d in active_docs if int(d.get("reps_completed", 0) or 0) > 0]
+    session_count = len(workout_docs)
 
     if session_count == 0:
-        # Return a zero-state summary for new patients
+        # Return a zero-state summary when no valid repetitions have been logged yet
         return ProgressSummaryResponse(
             patient_id=patient_id,
             session_count=0,
@@ -69,30 +78,39 @@ async def get_progress_summary(patient_id: str) -> ProgressSummaryResponse:
             recent_sessions=[],
         )
 
-    # Core aggregations
-    accuracy_values = [d["average_form_accuracy_pct"] for d in all_docs]
-    avg_accuracy = sum(accuracy_values) / len(accuracy_values)
+    # Core aggregations (exclude 0-rep / unmeasured scores)
+    accuracy_values = [
+        float(d["average_form_accuracy_pct"])
+        for d in workout_docs
+        if _has_valid_measured_accuracy(d)
+    ]
+    avg_accuracy = (sum(accuracy_values) / len(accuracy_values)) if accuracy_values else 0.0
 
-    angles = [d["peak_angle_degrees"] for d in all_docs if d.get("peak_angle_degrees") is not None]
+    angles = [
+        d["peak_angle_degrees"]
+        for d in workout_docs
+        if _has_valid_measured_angle(d) and d.get("peak_angle_degrees") is not None
+    ]
     peak_angle = max(angles) if angles else None
 
-    total_reps = sum(d["reps_completed"] for d in all_docs)
+    total_reps = sum(int(d.get("reps_completed", 0) or 0) for d in workout_docs)
 
-    # Weekly adherence — count sessions in the last 7 days
+    # Weekly adherence — count workout sessions in the last 7 days
     week_ago = datetime.utcnow() - timedelta(days=7)
-    sessions_this_week = sum(1 for d in all_docs if d["created_at"] >= week_ago)
-    # Target: 1 session per day = 7 per week → 100%
+    sessions_this_week = sum(
+        1 for d in workout_docs if isinstance(d.get("created_at"), datetime) and d["created_at"] >= week_ago
+    )
     weekly_adherence = min(round((sessions_this_week / 7) * 100, 1), 100.0)
 
     # Active streak — walk backwards through days
-    streak = _compute_streak(all_docs)
+    streak = _compute_streak(workout_docs)
 
     # Composite recovery score: 60% accuracy + 40% adherence
     overall_score = round(0.6 * avg_accuracy + 0.4 * weekly_adherence, 1)
 
     # Last 5 sessions for the history table
     recent_sessions: List[SessionResponse] = [
-        _session_doc_to_response(d) for d in all_docs[:5]
+        _session_doc_to_response(d) for d in workout_docs[:5]
     ]
 
     return ProgressSummaryResponse(

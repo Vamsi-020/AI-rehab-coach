@@ -7,7 +7,44 @@ import {
 } from '../common/Icons';
 
 import Button from '../common/Button';
-import { createPrescription } from '../../api/client';
+import { createPrescription, updatePrescription } from '../../api/client';
+import { isExerciseActive } from '../../services/exerciseDefinitions';
+
+const DEFAULT_ACTIVE_EXERCISES = [
+  { slug: 'shoulder-abduction-scapular', name: 'Shoulder Abduction (Scapular Plane)', target_joint: 'shoulder' },
+  { slug: 'shoulder-external-rotation', name: 'Shoulder External Rotation', target_joint: 'shoulder' },
+];
+
+const SIDE_OPTIONS = [
+  { value: 'right', label: 'Right Side' },
+  { value: 'left', label: 'Left Side' },
+  { value: 'bilateral', label: 'Bilateral (Both)' },
+  { value: 'central', label: 'Central / Core' },
+];
+
+const STATUS_OPTIONS = [
+  { value: 'active', label: 'Active' },
+  { value: 'paused', label: 'Paused (Inactive)' },
+  { value: 'completed', label: 'Completed' },
+];
+
+const INPUT_STYLE = {
+  width: '100%',
+  padding: '0.55rem 0.75rem',
+  borderRadius: '6px',
+  border: '1px solid var(--border-color, #cbd5e1)',
+  background: 'var(--bg-main, #ffffff)',
+  color: 'var(--text-main, #0f172a)',
+  fontSize: '0.9rem',
+};
+
+const LABEL_STYLE = {
+  display: 'block',
+  marginBottom: '0.35rem',
+  fontSize: '0.84rem',
+  fontWeight: 500,
+  color: 'var(--text-main, #0f172a)',
+};
 
 const PrescriptionModal = ({
   isOpen,
@@ -15,14 +52,26 @@ const PrescriptionModal = ({
   patients = [],
   exercises = [],
   initialPatientId = null,
+  initialPrescription = null,
   onPrescriptionCreated,
 }) => {
+  const isEditMode = Boolean(initialPrescription?.id);
+  const filteredCatalog = exercises.filter((ex) =>
+    typeof ex.is_active === 'boolean' ? ex.is_active : isExerciseActive(ex.slug || ex.id)
+  );
+  const selectableExercises =
+    exercises.length > 0 ? filteredCatalog : DEFAULT_ACTIVE_EXERCISES;
+
   const [patientId, setPatientId] = useState(initialPatientId || '');
   const [exerciseId, setExerciseId] = useState('');
+  const [affectedSide, setAffectedSide] = useState('right');
   const [sets, setSets] = useState(3);
   const [reps, setReps] = useState(10);
   const [frequency, setFrequency] = useState(5);
+  const [startDate, setStartDate] = useState('');
+  const [endDate, setEndDate] = useState('');
   const [targetRom, setTargetRom] = useState('');
+  const [status, setStatus] = useState('active');
   const [instructions, setInstructions] = useState('');
 
   const [loading, setLoading] = useState(false);
@@ -30,123 +79,211 @@ const PrescriptionModal = ({
   const [success, setSuccess] = useState(false);
 
   useEffect(() => {
-    if (isOpen) {
-      setPatientId(initialPatientId || (patients.length > 0 ? patients[0].id : ''));
-      setExerciseId(exercises.length > 0 ? (exercises[0].slug || exercises[0].id) : '');
+    if (!isOpen) return;
+
+    const todayIso = new Date().toISOString().slice(0, 10);
+    if (initialPrescription?.id) {
+      setPatientId(initialPrescription.patient_id || initialPatientId || '');
+      const initialSlug = initialPrescription.exercise_slug || initialPrescription.exercise_id;
+      const defaultSlug = selectableExercises[0]?.slug || selectableExercises[0]?.id || '';
+      const isInitialSelectable = selectableExercises.some(
+        (ex) => (ex.slug || ex.id) === initialSlug
+      );
+      setExerciseId(isInitialSelectable || isExerciseActive(initialSlug) ? initialSlug : defaultSlug);
+      setAffectedSide(initialPrescription.affected_side || 'right');
+      setSets(initialPrescription.prescribed_sets ?? 3);
+      setReps(initialPrescription.prescribed_reps ?? 10);
+      setFrequency(initialPrescription.frequency_per_week ?? 5);
+      setStartDate(
+        initialPrescription.start_date ? String(initialPrescription.start_date).slice(0, 10) : todayIso
+      );
+      setEndDate(
+        initialPrescription.end_date ? String(initialPrescription.end_date).slice(0, 10) : ''
+      );
+      setTargetRom(
+        initialPrescription.target_rom_degrees != null
+          ? String(initialPrescription.target_rom_degrees)
+          : ''
+      );
+      setStatus(initialPrescription.status || 'active');
+      setInstructions(initialPrescription.custom_instructions || '');
+    } else {
+      const targetId = initialPatientId || (patients.length > 0 ? patients[0].id : '');
+      const matchedPatient = patients.find((p) => p.id === targetId || p.user_id === targetId);
+      setPatientId(targetId);
+      setExerciseId(selectableExercises[0]?.slug || selectableExercises[0]?.id || '');
+      setAffectedSide(matchedPatient?.affected_side || 'right');
       setSets(3);
       setReps(10);
       setFrequency(5);
+      setStartDate(todayIso);
+      setEndDate('');
       setTargetRom('');
+      setStatus('active');
       setInstructions('');
-      setError(null);
-      setSuccess(false);
     }
-  }, [isOpen, initialPatientId, patients, exercises]);
+    setError(null);
+    setSuccess(false);
+  }, [isOpen, initialPatientId, initialPrescription, patients, exercises]);
 
   if (!isOpen) return null;
+
+  const handlePatientChange = (nextId) => {
+    setPatientId(nextId);
+    const matched = patients.find((p) => p.id === nextId || p.user_id === nextId);
+    if (matched?.affected_side) {
+      setAffectedSide(matched.affected_side);
+    }
+  };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
     setError(null);
 
-    if (!patientId) {
+    const parsedSets = Number(sets);
+    const parsedReps = Number(reps);
+    const parsedFreq = Number(frequency);
+
+    if (!isEditMode && !patientId) {
       setError('Please select a patient from your roster.');
       return;
     }
-    if (!exerciseId) {
-      setError('Please select a therapeutic exercise from the catalog.');
+    const isSelectedValid =
+      selectableExercises.some((ex) => (ex.slug || ex.id) === exerciseId) ||
+      isExerciseActive(exerciseId);
+    if (!exerciseId || !isSelectedValid) {
+      setError('Please select an active exercise from the catalog.');
       return;
     }
-    if (sets < 1 || sets > 20) {
+    if (Number.isNaN(parsedSets) || parsedSets < 1 || parsedSets > 20) {
       setError('Prescribed sets must be between 1 and 20.');
       return;
     }
-    if (reps < 1 || reps > 100) {
+    if (Number.isNaN(parsedReps) || parsedReps < 1 || parsedReps > 100) {
       setError('Prescribed repetitions must be between 1 and 100.');
       return;
     }
-
-    const payload = {
-      patient_id: patientId,
-      exercise_id: exerciseId,
-      prescribed_sets: Number(sets),
-      prescribed_reps: Number(reps),
-      frequency_per_week: Number(frequency),
-      target_rom_degrees: targetRom ? Number(targetRom) : null,
-      custom_instructions: instructions.trim() || null,
-    };
+    if (Number.isNaN(parsedFreq) || parsedFreq < 1 || parsedFreq > 7) {
+      setError('Weekly schedule frequency must be between 1 and 7 days.');
+      return;
+    }
+    if (startDate && endDate && endDate < startDate) {
+      setError('End date must be on or after the start date.');
+      return;
+    }
 
     setLoading(true);
     try {
-      const res = await createPrescription(payload);
+      let res;
+      if (isEditMode) {
+        const updatePayload = {
+          exercise_id: exerciseId,
+          affected_side: affectedSide,
+          prescribed_sets: parsedSets,
+          prescribed_reps: parsedReps,
+          frequency_per_week: parsedFreq,
+          target_rom_degrees: targetRom !== '' ? Number(targetRom) : null,
+          custom_instructions: instructions.trim() || '',
+          start_date: startDate || null,
+          end_date: endDate || null,
+          status,
+        };
+        res = await updatePrescription(initialPrescription.id, updatePayload);
+      } else {
+        const createPayload = {
+          patient_id: patientId,
+          exercise_id: exerciseId,
+          affected_side: affectedSide,
+          prescribed_sets: parsedSets,
+          prescribed_reps: parsedReps,
+          frequency_per_week: parsedFreq,
+          target_rom_degrees: targetRom !== '' ? Number(targetRom) : null,
+          custom_instructions: instructions.trim() || null,
+          start_date: startDate || null,
+          end_date: endDate || null,
+        };
+        res = await createPrescription(createPayload);
+      }
+
       setSuccess(true);
       if (onPrescriptionCreated) {
-        onPrescriptionCreated(res);
+        onPrescriptionCreated(res, isEditMode ? 'updated' : 'created');
       }
       setTimeout(() => {
         onClose();
-      }, 1200);
+      }, 900);
     } catch (err) {
-      setError(err?.message || 'Failed to prescribe routine. Please verify connection and try again.');
+      setError(err?.message || 'Failed to save prescription. Please verify connection and try again.');
     } finally {
       setLoading(false);
     }
   };
 
   return (
-    <div className="modal-overlay" style={{
-      position: 'fixed',
-      top: 0,
-      left: 0,
-      right: 0,
-      bottom: 0,
-      backgroundColor: 'rgba(15, 23, 42, 0.75)',
-      backdropFilter: 'blur(4px)',
-      display: 'flex',
-      alignItems: 'center',
-      justifyContent: 'center',
-      zIndex: 1000,
-      padding: '1rem',
-    }}>
-      <div className="modal-container" style={{
-        background: 'var(--bg-card, #ffffff)',
-        borderRadius: 'var(--radius-lg, 12px)',
-        border: '1px solid var(--border-color, #e2e8f0)',
-        boxShadow: 'var(--shadow-xl, 0 20px 25px -5px rgba(0, 0, 0, 0.1))',
-        width: '100%',
-        maxWidth: '560px',
-        maxHeight: '90vh',
-        overflowY: 'auto',
+    <div
+      className="modal-overlay"
+      style={{
+        position: 'fixed',
+        top: 0,
+        left: 0,
+        right: 0,
+        bottom: 0,
+        backgroundColor: 'rgba(15, 23, 42, 0.75)',
+        backdropFilter: 'blur(4px)',
         display: 'flex',
-        flexDirection: 'column',
-      }}>
-        {/* Modal Header */}
-        <div style={{
+        alignItems: 'center',
+        justifyContent: 'center',
+        zIndex: 1000,
+        padding: '1rem',
+      }}
+    >
+      <div
+        className="modal-container"
+        style={{
+          background: 'var(--bg-card, #ffffff)',
+          borderRadius: 'var(--radius-lg, 12px)',
+          border: '1px solid var(--border-color, #e2e8f0)',
+          boxShadow: 'var(--shadow-xl, 0 20px 25px -5px rgba(0, 0, 0, 0.1))',
+          width: '100%',
+          maxWidth: '580px',
+          maxHeight: '92vh',
+          overflowY: 'auto',
           display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          padding: '1.25rem 1.5rem',
-          borderBottom: '1px solid var(--border-color, #e2e8f0)',
-        }}>
+          flexDirection: 'column',
+        }}
+      >
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            padding: '1.25rem 1.5rem',
+            borderBottom: '1px solid var(--border-color, #e2e8f0)',
+          }}
+        >
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-            <div style={{
-              width: 36,
-              height: 36,
-              borderRadius: '8px',
-              backgroundColor: 'rgba(13, 148, 136, 0.1)',
-              color: 'var(--primary-color, #0d9488)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-            }}>
+            <div
+              style={{
+                width: 36,
+                height: 36,
+                borderRadius: '8px',
+                backgroundColor: 'rgba(13, 148, 136, 0.1)',
+                color: 'var(--primary-color, #0d9488)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
               <DumbbellIcon size={20} />
             </div>
             <div>
               <h3 style={{ margin: 0, fontSize: '1.15rem', fontWeight: 600, color: 'var(--text-main, #0f172a)' }}>
-                Prescribe Exercise Routine
+                {isEditMode ? 'Edit Exercise Prescription' : 'Prescribe Exercise Routine'}
               </h3>
               <p style={{ margin: 0, fontSize: '0.8rem', color: 'var(--text-muted, #64748b)' }}>
-                Assign evidence-based protocol to patient
+                {isEditMode
+                  ? 'Update protocol parameters, affected side, schedule, or status'
+                  : 'Assign evidence-based protocol to an assigned patient'}
               </p>
             </div>
           </div>
@@ -167,61 +304,55 @@ const PrescriptionModal = ({
           </button>
         </div>
 
-        {/* Modal Body / Form */}
-        <form onSubmit={handleSubmit} style={{ padding: '1.5rem', display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+        <form onSubmit={handleSubmit} style={{ padding: '1.5rem', display: 'flex', flexDirection: 'column', gap: '1.1rem' }}>
           {error && (
-            <div style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '0.5rem',
-              padding: '0.75rem 1rem',
-              borderRadius: '8px',
-              backgroundColor: 'rgba(239, 68, 68, 0.1)',
-              color: 'var(--danger-color, #ef4444)',
-              fontSize: '0.875rem',
-            }}>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '0.5rem',
+                padding: '0.75rem 1rem',
+                borderRadius: '8px',
+                backgroundColor: 'rgba(239, 68, 68, 0.1)',
+                color: 'var(--danger-color, #ef4444)',
+                fontSize: '0.875rem',
+              }}
+            >
               <AlertCircleIcon size={18} />
               <span>{error}</span>
             </div>
           )}
 
           {success && (
-            <div style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '0.5rem',
-              padding: '0.75rem 1rem',
-              borderRadius: '8px',
-              backgroundColor: 'rgba(16, 185, 129, 0.1)',
-              color: '#059669',
-              fontSize: '0.875rem',
-            }}>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '0.5rem',
+                padding: '0.75rem 1rem',
+                borderRadius: '8px',
+                backgroundColor: 'rgba(16, 185, 129, 0.1)',
+                color: '#059669',
+                fontSize: '0.875rem',
+              }}
+            >
               <CheckCircleIcon size={18} />
-              <span>Prescription assigned successfully!</span>
+              <span>{isEditMode ? 'Prescription updated!' : 'Prescription assigned successfully!'}</span>
             </div>
           )}
 
-          {/* Patient Selection */}
           <div className="form-group">
-            <label style={{ display: 'block', marginBottom: '0.35rem', fontSize: '0.875rem', fontWeight: 500, color: 'var(--text-main)' }}>
+            <label style={LABEL_STYLE}>
               Target Patient <span style={{ color: 'var(--danger-color, #ef4444)' }}>*</span>
             </label>
             <select
               value={patientId}
-              onChange={(e) => setPatientId(e.target.value)}
-              className="form-control"
-              style={{
-                width: '100%',
-                padding: '0.625rem 0.75rem',
-                borderRadius: '6px',
-                border: '1px solid var(--border-color, #cbd5e1)',
-                background: 'var(--bg-main, #ffffff)',
-                color: 'var(--text-main, #0f172a)',
-                fontSize: '0.9rem',
-              }}
+              onChange={(e) => handlePatientChange(e.target.value)}
+              disabled={isEditMode}
+              style={{ ...INPUT_STYLE, opacity: isEditMode ? 0.75 : 1 }}
             >
               {patients.length === 0 ? (
-                <option value="">No patients available in roster</option>
+                <option value="">No assigned patients in roster</option>
               ) : (
                 patients.map((p) => (
                   <option key={p.id} value={p.id}>
@@ -232,171 +363,128 @@ const PrescriptionModal = ({
             </select>
           </div>
 
-          {/* Exercise Selection */}
-          <div className="form-group">
-            <label style={{ display: 'block', marginBottom: '0.35rem', fontSize: '0.875rem', fontWeight: 500, color: 'var(--text-main)' }}>
-              Catalog Exercise <span style={{ color: 'var(--danger-color, #ef4444)' }}>*</span>
-            </label>
-            <select
-              value={exerciseId}
-              onChange={(e) => setExerciseId(e.target.value)}
-              className="form-control"
-              style={{
-                width: '100%',
-                padding: '0.625rem 0.75rem',
-                borderRadius: '6px',
-                border: '1px solid var(--border-color, #cbd5e1)',
-                background: 'var(--bg-main, #ffffff)',
-                color: 'var(--text-main, #0f172a)',
-                fontSize: '0.9rem',
-              }}
-            >
-              {exercises.length === 0 ? (
-                <option value="knee-flexion">Knee Flexion Extension (Default)</option>
-              ) : (
-                exercises.map((ex) => (
+          <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: '0.75rem' }}>
+            <div className="form-group">
+              <label style={LABEL_STYLE}>
+                Exercise <span style={{ color: 'var(--danger-color, #ef4444)' }}>*</span>
+              </label>
+              <select
+                value={exerciseId}
+                onChange={(e) => setExerciseId(e.target.value)}
+                style={INPUT_STYLE}
+              >
+                {selectableExercises.map((ex) => (
                   <option key={ex.slug || ex.id} value={ex.slug || ex.id}>
-                    {ex.name} ({ex.target_joint || 'Joint'} • {ex.difficulty || 'Moderate'})
+                    {ex.name} ({ex.target_joint || 'shoulder'})
                   </option>
-                ))
-              )}
-            </select>
+                ))}
+              </select>
+            </div>
+
+            <div className="form-group">
+              <label style={LABEL_STYLE}>Affected Side</label>
+              <select
+                value={affectedSide}
+                onChange={(e) => setAffectedSide(e.target.value)}
+                style={INPUT_STYLE}
+              >
+                {SIDE_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
 
-          {/* Sets, Reps & Frequency Grid */}
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '0.75rem' }}>
             <div className="form-group">
-              <label style={{ display: 'block', marginBottom: '0.35rem', fontSize: '0.825rem', fontWeight: 500, color: 'var(--text-main)' }}>
-                Sets / Session
-              </label>
-              <input
-                type="number"
-                min="1"
-                max="20"
-                value={sets}
-                onChange={(e) => setSets(e.target.value)}
-                style={{
-                  width: '100%',
-                  padding: '0.5rem 0.75rem',
-                  borderRadius: '6px',
-                  border: '1px solid var(--border-color, #cbd5e1)',
-                  background: 'var(--bg-main, #ffffff)',
-                  color: 'var(--text-main, #0f172a)',
-                  fontSize: '0.9rem',
-                }}
-              />
+              <label style={LABEL_STYLE}>Sets / Session</label>
+              <input type="number" min="1" max="20" value={sets} onChange={(e) => setSets(e.target.value)} style={INPUT_STYLE} />
             </div>
 
             <div className="form-group">
-              <label style={{ display: 'block', marginBottom: '0.35rem', fontSize: '0.825rem', fontWeight: 500, color: 'var(--text-main)' }}>
-                Reps / Set
-              </label>
-              <input
-                type="number"
-                min="1"
-                max="100"
-                value={reps}
-                onChange={(e) => setReps(e.target.value)}
-                style={{
-                  width: '100%',
-                  padding: '0.5rem 0.75rem',
-                  borderRadius: '6px',
-                  border: '1px solid var(--border-color, #cbd5e1)',
-                  background: 'var(--bg-main, #ffffff)',
-                  color: 'var(--text-main, #0f172a)',
-                  fontSize: '0.9rem',
-                }}
-              />
+              <label style={LABEL_STYLE}>Target Reps / Set</label>
+              <input type="number" min="1" max="100" value={reps} onChange={(e) => setReps(e.target.value)} style={INPUT_STYLE} />
             </div>
 
             <div className="form-group">
-              <label style={{ display: 'block', marginBottom: '0.35rem', fontSize: '0.825rem', fontWeight: 500, color: 'var(--text-main)' }}>
-                Days / Week
-              </label>
+              <label style={LABEL_STYLE}>Days / Week</label>
               <input
                 type="number"
                 min="1"
                 max="7"
                 value={frequency}
                 onChange={(e) => setFrequency(e.target.value)}
-                style={{
-                  width: '100%',
-                  padding: '0.5rem 0.75rem',
-                  borderRadius: '6px',
-                  border: '1px solid var(--border-color, #cbd5e1)',
-                  background: 'var(--bg-main, #ffffff)',
-                  color: 'var(--text-main, #0f172a)',
-                  fontSize: '0.9rem',
-                }}
+                style={INPUT_STYLE}
               />
             </div>
           </div>
 
-          {/* Target ROM */}
-          <div className="form-group">
-            <label style={{ display: 'block', marginBottom: '0.35rem', fontSize: '0.875rem', fontWeight: 500, color: 'var(--text-main)' }}>
-              Target ROM Degrees <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>(Optional biomechanical goal)</span>
-            </label>
-            <input
-              type="number"
-              step="0.5"
-              min="0"
-              max="360"
-              placeholder="e.g. 120.0"
-              value={targetRom}
-              onChange={(e) => setTargetRom(e.target.value)}
-              style={{
-                width: '100%',
-                padding: '0.5rem 0.75rem',
-                borderRadius: '6px',
-                border: '1px solid var(--border-color, #cbd5e1)',
-                background: 'var(--bg-main, #ffffff)',
-                color: 'var(--text-main, #0f172a)',
-                fontSize: '0.9rem',
-              }}
-            />
+          <div style={{ display: 'grid', gridTemplateColumns: isEditMode ? '1fr 1fr 1fr' : '1fr 1fr 1fr', gap: '0.75rem' }}>
+            <div className="form-group">
+              <label style={LABEL_STYLE}>Start Date</label>
+              <input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} style={INPUT_STYLE} />
+            </div>
+
+            <div className="form-group">
+              <label style={LABEL_STYLE}>End Date (Schedule)</label>
+              <input type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} style={INPUT_STYLE} />
+            </div>
+
+            <div className="form-group">
+              <label style={LABEL_STYLE}>Target ROM (°)</label>
+              <input
+                type="number"
+                step="0.5"
+                min="0"
+                max="360"
+                placeholder="e.g. 120"
+                value={targetRom}
+                onChange={(e) => setTargetRom(e.target.value)}
+                style={INPUT_STYLE}
+              />
+            </div>
           </div>
 
-          {/* Clinical Instructions / Notes */}
+          {isEditMode && (
+            <div className="form-group">
+              <label style={LABEL_STYLE}>Prescription Status</label>
+              <select value={status} onChange={(e) => setStatus(e.target.value)} style={INPUT_STYLE}>
+                {STATUS_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
           <div className="form-group">
-            <label style={{ display: 'block', marginBottom: '0.35rem', fontSize: '0.875rem', fontWeight: 500, color: 'var(--text-main)' }}>
-              Clinical Guidance Notes <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>(Patient instructions)</span>
+            <label style={LABEL_STYLE}>
+              Clinical Guidance Notes <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>(Visible to patient)</span>
             </label>
             <textarea
               rows="3"
               placeholder="e.g. Maintain smooth cadence, avoid lumbar hyperextension, stop immediately if pain exceeds 3/10."
               value={instructions}
               onChange={(e) => setInstructions(e.target.value)}
-              style={{
-                width: '100%',
-                padding: '0.625rem 0.75rem',
-                borderRadius: '6px',
-                border: '1px solid var(--border-color, #cbd5e1)',
-                background: 'var(--bg-main, #ffffff)',
-                color: 'var(--text-main, #0f172a)',
-                fontSize: '0.875rem',
-                resize: 'vertical',
-              }}
+              style={{ ...INPUT_STYLE, fontSize: '0.875rem', resize: 'vertical' }}
             />
           </div>
 
-          {/* Modal Actions */}
-          <div style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'flex-end',
-            gap: '0.75rem',
-            marginTop: '0.5rem',
-            paddingTop: '1rem',
-            borderTop: '1px solid var(--border-color, #e2e8f0)',
-          }}>
-            <Button
-              variant="outline"
-              size="md"
-              type="button"
-              onClick={onClose}
-              disabled={loading}
-            >
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'flex-end',
+              gap: '0.75rem',
+              marginTop: '0.25rem',
+              paddingTop: '1rem',
+              borderTop: '1px solid var(--border-color, #e2e8f0)',
+            }}
+          >
+            <Button variant="outline" size="md" type="button" onClick={onClose} disabled={loading}>
               Cancel
             </Button>
             <Button
@@ -404,9 +492,15 @@ const PrescriptionModal = ({
               size="md"
               type="submit"
               icon={DumbbellIcon}
-              disabled={loading || success || patients.length === 0}
+              disabled={loading || success || (!isEditMode && patients.length === 0)}
             >
-              {loading ? 'Assigning Routine...' : 'Assign Routine'}
+              {loading
+                ? isEditMode
+                  ? 'Saving Changes...'
+                  : 'Assigning Routine...'
+                : isEditMode
+                ? 'Save Prescription'
+                : 'Assign Routine'}
             </Button>
           </div>
         </form>

@@ -27,6 +27,7 @@ import { createExerciseAnalyzer } from '../../services/exerciseAnalyzer';
 import { createRepCounter } from '../../services/repCounter';
 import { createMovementQualityAnalyzer } from '../../services/movementQualityAnalyzer';
 import { createFeedbackEngine } from '../../services/feedbackEngine';
+import { getExerciseDefinition } from '../../services/exerciseDefinitions';
 
 /**
  * PoseCameraView Component.
@@ -48,7 +49,7 @@ const PoseCameraView = ({
   processorConfig = null,
   angleConfig = null,
   primaryJointKey = null,
-  exerciseId = 'knee-flexion',
+  exerciseId = null,
   repCounterConfig = null,
   qualityConfig = null,
   feedbackConfig = null,
@@ -66,6 +67,31 @@ const PoseCameraView = ({
   const repCounterRef = useRef(null);
   const qualityAnalyzerRef = useRef(null);
   const feedbackEngineRef = useRef(null);
+  const selectedSideRef = useRef(selectedSide);
+  const isPausedRef = useRef(isPaused);
+  const onPoseDetectedRef = useRef(onPoseDetected);
+  const primaryJointKeyRef = useRef(primaryJointKey);
+  const isMountedRef = useRef(true);
+  const cameraStatusRef = useRef(CAMERA_STATUS.STARTING);
+  const latestRepDataRef = useRef(null);
+  const latestQualityDataRef = useRef(null);
+  const latestSessionQualityRef = useRef(null);
+
+  useEffect(() => {
+    selectedSideRef.current = selectedSide;
+  }, [selectedSide]);
+
+  useEffect(() => {
+    isPausedRef.current = isPaused;
+  }, [isPaused]);
+
+  useEffect(() => {
+    onPoseDetectedRef.current = onPoseDetected;
+  }, [onPoseDetected]);
+
+  useEffect(() => {
+    primaryJointKeyRef.current = primaryJointKey;
+  }, [primaryJointKey]);
 
   // DEV DEBUG: diagnostic tracking refs & state
   const debugLastUpdateRef = useRef(0);
@@ -84,6 +110,8 @@ const PoseCameraView = ({
   const [sessionQuality, setSessionQuality] = useState(null);
   const [feedbackData, setFeedbackData] = useState(null);
 
+  const [exerciseError, setExerciseError] = useState(null);
+
   // Initialize Landmark Processor
   useEffect(() => {
     processorRef.current = createPoseProcessor(processorConfig || {});
@@ -94,32 +122,37 @@ const PoseCameraView = ({
     angleEngineRef.current = createAngleEngine(angleConfig || {});
   }, [angleConfig]);
 
-  // Initialize Exercise Analyzer
+  // Initialize Exercise Analyzer, RepCounter & MovementQualityAnalyzer only when exerciseId is supported
   useEffect(() => {
-    analyzerRef.current = createExerciseAnalyzer(exerciseId, {
-      preferredSide: selectedSide || 'auto',
-    });
-  }, [exerciseId, selectedSide]);
-
-  // Dynamically update side on existing analyzer instance
-  useEffect(() => {
-    if (analyzerRef.current && selectedSide) {
-      analyzerRef.current.setSelectedSide?.(selectedSide);
+    const def = getExerciseDefinition(exerciseId);
+    if (!def) {
+      analyzerRef.current = null;
+      repCounterRef.current = null;
+      qualityAnalyzerRef.current = null;
+      setExerciseError(`Unsupported or unknown exercise: "${exerciseId || 'none'}".`);
+      return;
     }
-  }, [selectedSide]);
 
-  // Initialize Repetition Counter
-  useEffect(() => {
-    repCounterRef.current = createRepCounter(exerciseId, repCounterConfig || {});
+    setExerciseError(null);
+    analyzerRef.current = createExerciseAnalyzer(def, {
+      preferredSide: selectedSideRef.current || 'auto',
+    });
+    repCounterRef.current = createRepCounter(def, repCounterConfig || {});
+    qualityAnalyzerRef.current = createMovementQualityAnalyzer(def, qualityConfig || {});
+    latestRepDataRef.current = null;
+    latestQualityDataRef.current = null;
+    latestSessionQualityRef.current = null;
     setRepData(null);
-  }, [exerciseId, repCounterConfig]);
-
-  // Initialize Movement Quality Analyzer
-  useEffect(() => {
-    qualityAnalyzerRef.current = createMovementQualityAnalyzer(exerciseId, qualityConfig || {});
     setQualityData(null);
     setSessionQuality(null);
-  }, [exerciseId, qualityConfig]);
+  }, [exerciseId, repCounterConfig, qualityConfig]);
+
+  // Dynamically update side on existing analyzer instance without resetting rep count
+  useEffect(() => {
+    if (analyzerRef.current) {
+      analyzerRef.current.setSelectedSide?.(selectedSide || 'auto');
+    }
+  }, [selectedSide]);
 
   // Initialize Real-Time Feedback Engine
   useEffect(() => {
@@ -143,6 +176,7 @@ const PoseCameraView = ({
   // Notify parent of status changes
   const updateStatus = useCallback(
     (status) => {
+      cameraStatusRef.current = status;
       setCameraStatus(status);
       if (onStatusChange) onStatusChange(status);
     },
@@ -185,7 +219,7 @@ const PoseCameraView = ({
       video.readyState >= 2 &&
       !video.paused &&
       !video.ended &&
-      !isPaused
+      !isPausedRef.current
     ) {
       // Keep canvas display dimensions in sync with video
       if (
@@ -216,21 +250,23 @@ const PoseCameraView = ({
 
           // Calculate joint angles from processed pose
           let angles = null;
+          let resolvedActiveAngle = null;
           if (processedPose && angleEngineRef.current) {
             angles = angleEngineRef.current.calculateAll(processedPose);
 
-            // Select primary angle to display derived from active exercise definition
+            // Select primary angle to display derived from active exercise definition & strict side selection
             const primaryJoints = analyzerRef.current?.definition?.primaryJoints || [];
-            const defaultSideTarget = selectedSide === 'right'
+            const activePrefSide = selectedSideRef.current;
+            const hasExplicitSide = activePrefSide === 'left' || activePrefSide === 'right';
+            const defaultSideTarget = activePrefSide === 'right'
               ? primaryJoints.find((j) => j.toLowerCase().startsWith('right'))
-              : selectedSide === 'left'
+              : activePrefSide === 'left'
               ? primaryJoints.find((j) => j.toLowerCase().startsWith('left'))
               : primaryJoints[0];
-            const targetJoint = primaryJointKey || defaultSideTarget || primaryJoints[0] || 'leftShoulder';
+            const targetJoint = primaryJointKeyRef.current || defaultSideTarget || primaryJoints[0] || 'leftShoulder';
 
             let active = angles[targetJoint];
-            // If the designated primary joint is invalid, try the alternate side from primaryJoints
-            if (!active?.isValid && primaryJoints.length > 0) {
+            if (!hasExplicitSide && !active?.isValid && primaryJoints.length > 0) {
               for (const jKey of primaryJoints) {
                 if (angles[jKey]?.isValid) {
                   active = angles[jKey];
@@ -238,10 +274,11 @@ const PoseCameraView = ({
                 }
               }
             }
-            if (!active?.isValid) {
+            if (!hasExplicitSide && !active?.isValid && primaryJoints.length === 0) {
               active = Object.values(angles).find((a) => a.isValid) || null;
             }
-            setActiveAngleData(active?.isValid ? active : null);
+            resolvedActiveAngle = active?.isValid ? active : null;
+            setActiveAngleData(resolvedActiveAngle);
           } else {
             setActiveAngleData(null);
           }
@@ -249,8 +286,8 @@ const PoseCameraView = ({
           // Evaluate exercise movement state
           let analysis = null;
           let repResult = null;
-          let latestQ = qualityData;
-          let currentSessionQ = sessionQuality;
+          let latestQ = latestQualityDataRef.current;
+          let currentSessionQ = latestSessionQualityRef.current;
 
           if (processedPose && angles && analyzerRef.current) {
             analysis = analyzerRef.current.analyze(processedPose, angles, timestamp);
@@ -258,7 +295,8 @@ const PoseCameraView = ({
 
             // Keep displayed angle synchronized with analyzer's resolved active joint
             if (analysis?.primaryJoint && angles[analysis.primaryJoint]?.isValid) {
-              setActiveAngleData(angles[analysis.primaryJoint]);
+              resolvedActiveAngle = angles[analysis.primaryJoint];
+              setActiveAngleData(resolvedActiveAngle);
             }
 
             // Record frame telemetry for movement quality analysis
@@ -266,12 +304,15 @@ const PoseCameraView = ({
 
             if (repCounterRef.current) {
               repResult = repCounterRef.current.process(analysis, timestamp);
+              latestRepDataRef.current = repResult;
               setRepData(repResult);
 
               // When a repetition completes, evaluate its movement quality
               if (repResult && repResult.rep_completed && qualityAnalyzerRef.current) {
                 latestQ = qualityAnalyzerRef.current.evaluateRepetition(repResult);
                 currentSessionQ = qualityAnalyzerRef.current.getSessionQuality();
+                latestQualityDataRef.current = latestQ;
+                latestSessionQualityRef.current = currentSessionQ;
                 setQualityData(latestQ);
                 setSessionQuality(currentSessionQ);
               }
@@ -284,7 +325,7 @@ const PoseCameraView = ({
           let feedbackObj = null;
           if (feedbackEngineRef.current) {
             feedbackObj = feedbackEngineRef.current.evaluate({
-              cameraStatus,
+              cameraStatus: cameraStatusRef.current,
               pose: processedPose || { landmarks },
               angles,
               analysis,
@@ -298,12 +339,12 @@ const PoseCameraView = ({
           setTrackingScore(displayScore);
           drawPoseOverlay(ctx, landmarks, canvas.width, canvas.height, true, 0.5);
 
-          if (onPoseDetected) {
-            onPoseDetected({
+          if (onPoseDetectedRef.current) {
+            onPoseDetectedRef.current({
               landmarks,
               processedPose,
               angles,
-              activeAngle: activeAngleData,
+              activeAngle: resolvedActiveAngle,
               analysis,
               repData: repResult,
               repCount: repResult?.rep_count ?? 0,
@@ -315,82 +356,84 @@ const PoseCameraView = ({
             });
           }
 
-          // DEV DEBUG: Capture live shoulder abduction telemetry & log state transitions
-          const currentSide = selectedSide || analyzerRef.current?.options?.preferredSide || 'auto';
-          const currentJoint = analysis?.primaryJoint || analyzerRef.current?.activeJointKey || 'none';
-          const lShoulderAng = angles?.leftShoulder?.angle;
-          const rShoulderAng = angles?.rightShoulder?.angle;
-          const actAngleVal = (currentJoint && angles?.[currentJoint]?.angle != null)
-            ? angles[currentJoint].angle
-            : (analyzerRef.current?.smoothedAngle != null
-                ? Math.round(analyzerRef.current.smoothedAngle * 10) / 10
-                : null);
+          if (import.meta.env?.DEV) {
+            // DEV DEBUG: Capture live shoulder abduction telemetry & log state transitions
+            const currentSide = selectedSideRef.current || analyzerRef.current?.options?.preferredSide || 'auto';
+            const currentJoint = analysis?.primaryJoint || analyzerRef.current?.activeJointKey || 'none';
+            const lShoulderAng = angles?.leftShoulder?.angle;
+            const rShoulderAng = angles?.rightShoulder?.angle;
+            const actAngleVal = (currentJoint && angles?.[currentJoint]?.angle != null)
+              ? angles[currentJoint].angle
+              : (analyzerRef.current?.smoothedAngle != null
+                  ? Math.round(analyzerRef.current.smoothedAngle * 10) / 10
+                  : null);
 
-          const curAnalyzerState = analysis?.state || analyzerRef.current?.currentState || 'N/A';
-          const curRepState = repResult?.state || repCounterRef.current?.state || 'N/A';
-          const curRepCount = repResult?.rep_count ?? repCounterRef.current?.repCount ?? 0;
-          const curPrevRepState = repCounterRef.current?.previousState || 'N/A';
-          const curReachedTarget = repCounterRef.current?.reachedTarget ?? false;
-          const curRepStartTime = repCounterRef.current?.repStartTime;
+            const curAnalyzerState = analysis?.state || analyzerRef.current?.currentState || 'N/A';
+            const curRepState = repResult?.state || repCounterRef.current?.state || 'N/A';
+            const curRepCount = repResult?.rep_count ?? repCounterRef.current?.repCount ?? 0;
+            const curPrevRepState = repCounterRef.current?.previousState || 'N/A';
+            const curReachedTarget = repCounterRef.current?.reachedTarget ?? false;
+            const curRepStartTime = repCounterRef.current?.repStartTime;
 
-          const lsConf = processedPose?.byName?.leftShoulder?.visibility;
-          const leConf = processedPose?.byName?.leftElbow?.visibility;
-          const lhConf = processedPose?.byName?.leftHip?.visibility;
-          const rsConf = processedPose?.byName?.rightShoulder?.visibility;
-          const reConf = processedPose?.byName?.rightElbow?.visibility;
-          const rhConf = processedPose?.byName?.rightHip?.visibility;
+            const lsConf = processedPose?.byName?.leftShoulder?.visibility;
+            const leConf = processedPose?.byName?.leftElbow?.visibility;
+            const lhConf = processedPose?.byName?.leftHip?.visibility;
+            const rsConf = processedPose?.byName?.rightShoulder?.visibility;
+            const reConf = processedPose?.byName?.rightElbow?.visibility;
+            const rhConf = processedPose?.byName?.rightHip?.visibility;
 
-          // Log state transitions and rep-count changes to console
-          if (
-            curAnalyzerState !== debugLastLoggedRef.current.analyzerState ||
-            curRepState !== debugLastLoggedRef.current.repState ||
-            curRepCount !== debugLastLoggedRef.current.repCount
-          ) {
-            debugLastLoggedRef.current = {
-              analyzerState: curAnalyzerState,
-              repState: curRepState,
-              repCount: curRepCount,
-            };
-            console.log(
-              `[REHAB DEBUG] ` +
-              `side=${currentSide} ` +
-              `joint=${currentJoint} ` +
-              `angle=${actAngleVal != null ? actAngleVal + '°' : 'N/A'} ` +
-              `state=${curAnalyzerState} ` +
-              `repState=${curRepState} ` +
-              `repCount=${curRepCount} ` +
-              `leftShoulderConf=${lsConf != null ? (lsConf * 100).toFixed(1) + '%' : 'N/A'} ` +
-              `leftElbowConf=${leConf != null ? (leConf * 100).toFixed(1) + '%' : 'N/A'} ` +
-              `rightShoulderConf=${rsConf != null ? (rsConf * 100).toFixed(1) + '%' : 'N/A'} ` +
-              `rightElbowConf=${reConf != null ? (reConf * 100).toFixed(1) + '%' : 'N/A'} ` +
-              `leftHipConf=${lhConf != null ? (lhConf * 100).toFixed(1) + '%' : 'N/A'} ` +
-              `rightHipConf=${rhConf != null ? (rhConf * 100).toFixed(1) + '%' : 'N/A'}`
-            );
-          }
+            // Log state transitions and rep-count changes to console in development only
+            if (
+              curAnalyzerState !== debugLastLoggedRef.current.analyzerState ||
+              curRepState !== debugLastLoggedRef.current.repState ||
+              curRepCount !== debugLastLoggedRef.current.repCount
+            ) {
+              debugLastLoggedRef.current = {
+                analyzerState: curAnalyzerState,
+                repState: curRepState,
+                repCount: curRepCount,
+              };
+              console.log(
+                `[REHAB DEBUG] ` +
+                `side=${currentSide} ` +
+                `joint=${currentJoint} ` +
+                `angle=${actAngleVal != null ? actAngleVal + '°' : 'N/A'} ` +
+                `state=${curAnalyzerState} ` +
+                `repState=${curRepState} ` +
+                `repCount=${curRepCount} ` +
+                `leftShoulderConf=${lsConf != null ? (lsConf * 100).toFixed(1) + '%' : 'N/A'} ` +
+                `leftElbowConf=${leConf != null ? (leConf * 100).toFixed(1) + '%' : 'N/A'} ` +
+                `rightShoulderConf=${rsConf != null ? (rsConf * 100).toFixed(1) + '%' : 'N/A'} ` +
+                `rightElbowConf=${reConf != null ? (reConf * 100).toFixed(1) + '%' : 'N/A'} ` +
+                `leftHipConf=${lhConf != null ? (lhConf * 100).toFixed(1) + '%' : 'N/A'} ` +
+                `rightHipConf=${rhConf != null ? (rhConf * 100).toFixed(1) + '%' : 'N/A'}`
+              );
+            }
 
-          // Throttle overlay re-render to ~10fps or state changes
-          if (timestamp - debugLastUpdateRef.current > 100 || curAnalyzerState !== debugData?.analyzerState) {
-            debugLastUpdateRef.current = timestamp;
-            setDebugData({
-              activeSide: currentSide,
-              activeJoint: currentJoint,
-              leftShoulderAngle: lShoulderAng,
-              rightShoulderAngle: rShoulderAng,
-              activeAngle: actAngleVal,
-              analyzerState: curAnalyzerState,
-              analyzerProgress: analysis?.progress ?? 0,
-              repState: curRepState,
-              repCount: curRepCount,
-              previousState: curPrevRepState,
-              reachedTarget: curReachedTarget,
-              repStartTime: curRepStartTime,
-              leftShoulderConf: lsConf,
-              leftElbowConf: leConf,
-              leftHipConf: lhConf,
-              rightShoulderConf: rsConf,
-              rightElbowConf: reConf,
-              rightHipConf: rhConf,
-            });
+            // Throttle overlay re-render to ~10fps or state changes
+            if (timestamp - debugLastUpdateRef.current > 100 || curAnalyzerState !== debugLastLoggedRef.current.analyzerState) {
+              debugLastUpdateRef.current = timestamp;
+              setDebugData({
+                activeSide: currentSide,
+                activeJoint: currentJoint,
+                leftShoulderAngle: lShoulderAng,
+                rightShoulderAngle: rShoulderAng,
+                activeAngle: actAngleVal,
+                analyzerState: curAnalyzerState,
+                analyzerProgress: analysis?.progress ?? 0,
+                repState: curRepState,
+                repCount: curRepCount,
+                previousState: curPrevRepState,
+                reachedTarget: curReachedTarget,
+                repStartTime: curRepStartTime,
+                leftShoulderConf: lsConf,
+                leftElbowConf: leConf,
+                leftHipConf: lhConf,
+                rightShoulderConf: rsConf,
+                rightElbowConf: reConf,
+                rightHipConf: rhConf,
+              });
+            }
           }
         } else {
           processorRef.current?.reset();
@@ -403,27 +446,27 @@ const PoseCameraView = ({
           let feedbackObj = null;
           if (feedbackEngineRef.current) {
             feedbackObj = feedbackEngineRef.current.evaluate({
-              cameraStatus,
+              cameraStatus: cameraStatusRef.current,
               pose: null,
               angles: null,
               analysis: null,
-              repData,
-              qualityData,
+              repData: latestRepDataRef.current,
+              qualityData: latestQualityDataRef.current,
             }, performance.now());
             setFeedbackData(feedbackObj);
           }
 
-          if (onPoseDetected) {
-            onPoseDetected({
+          if (onPoseDetectedRef.current) {
+            onPoseDetectedRef.current({
               landmarks: null,
               processedPose: null,
               angles: null,
               activeAngle: null,
               analysis: null,
-              repData: repData,
-              repCount: repData?.rep_count ?? 0,
-              qualityData: qualityData,
-              sessionQuality: sessionQuality,
+              repData: latestRepDataRef.current,
+              repCount: latestRepDataRef.current?.rep_count ?? 0,
+              qualityData: latestQualityDataRef.current,
+              sessionQuality: latestSessionQualityRef.current,
               feedbackData: feedbackObj,
               score: 0,
               isTracking: false,
@@ -435,8 +478,10 @@ const PoseCameraView = ({
       }
     }
 
-    animFrameIdRef.current = requestAnimationFrame(processFrame);
-  }, [isPaused, onPoseDetected, primaryJointKey]);
+    if (isMountedRef.current) {
+      animFrameIdRef.current = requestAnimationFrame(processFrame);
+    }
+  }, []);
 
   // Start Camera Stream
   const initCamera = useCallback(async () => {
@@ -450,6 +495,10 @@ const PoseCameraView = ({
     }
 
     const { stream, status, error } = await startCamera(videoRef.current);
+    if (!isMountedRef.current) {
+      stopCamera(stream, null);
+      return;
+    }
     streamRef.current = stream;
     updateStatus(status);
 
@@ -501,13 +550,17 @@ const PoseCameraView = ({
 
   // Lifecycle: Auto-start on mount, cleanup on unmount
   useEffect(() => {
+    isMountedRef.current = true;
+    const videoEl = videoRef.current;
     initCamera();
 
     return () => {
+      isMountedRef.current = false;
       if (animFrameIdRef.current) {
         cancelAnimationFrame(animFrameIdRef.current);
+        animFrameIdRef.current = null;
       }
-      stopCamera(streamRef.current, videoRef.current);
+      stopCamera(streamRef.current, videoEl);
       streamRef.current = null;
     };
   }, [initCamera]);
@@ -515,6 +568,29 @@ const PoseCameraView = ({
   return (
     <div className={`pose-camera-wrapper ${className}`}>
       <div className="camera-preview-frame">
+        {exerciseError && (
+          <div
+            role="alert"
+            style={{
+              position: 'absolute',
+              inset: 0,
+              zIndex: 20,
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              justifyContent: 'center',
+              padding: 24,
+              background: 'rgba(15, 23, 42, 0.9)',
+              color: '#fca5a5',
+              textAlign: 'center',
+              gap: 8,
+            }}
+          >
+            <AlertCircleIcon size={28} />
+            <strong>Unsupported Exercise Configuration</strong>
+            <span style={{ fontSize: '0.88rem', color: '#e2e8f0' }}>{exerciseError}</span>
+          </div>
+        )}
         {/* Real Video Element */}
         <video
           ref={videoRef}
@@ -669,8 +745,8 @@ const PoseCameraView = ({
           </div>
         )}
 
-        {/* TEMPORARY DEV DEBUG OVERLAY — SHOULDER ABDUCTION */}
-        {exerciseId?.includes('shoulder') && debugData && cameraStatus === CAMERA_STATUS.ACTIVE && (
+        {/* TEMPORARY DEV DEBUG OVERLAY — DEVELOPMENT BUILD ONLY */}
+        {import.meta.env?.DEV && exerciseId?.includes('shoulder') && debugData && cameraStatus === CAMERA_STATUS.ACTIVE && (
           <div
             style={{
               position: 'absolute',

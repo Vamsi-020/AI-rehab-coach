@@ -32,27 +32,18 @@ import Button from '../components/common/Button';
 import Card from '../components/common/Card';
 import PageHeader from '../components/common/PageHeader';
 import ProgressCard from '../components/progress/ProgressCard';
+import NavigationTabs from '../components/common/NavigationTabs';
+import { LineChart, BarChart, CHART_COLORS as C } from '../components/progress/ProgressCharts';
 import Sidebar from '../components/common/Sidebar';
 import {
+  downloadMyProgressPdf,
   getMyAnalytics,
-  getMyExerciseProgress,
   getMyHistory,
+  getPatientReports,
 } from '../api/client';
+import { getAppointmentStatusBadge, formatAppointmentType } from '../components/appointments/AppointmentScheduler';
+import { syncOfflineSessions } from '../services/sessionController';
 import { useAuth } from '../context/AuthContext';
-
-// ─── Colours ──────────────────────────────────────────────────────────────────
-const C = {
-  primary: '#0284c7',
-  primaryLight: '#38bdf8',
-  teal: '#14b8a6',
-  success: '#059669',
-  warning: '#d97706',
-  danger: '#dc2626',
-  muted: '#64748b',
-  border: '#e2e8f0',
-  bg: '#f8fafc',
-  surface: '#ffffff',
-};
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -79,133 +70,6 @@ function qualityLabel(score) {
   if (score >= 75) return 'Good';
   if (score >= 60) return 'Fair';
   return 'Needs Work';
-}
-
-// ─── SVG Line Chart ───────────────────────────────────────────────────────────
-
-function LineChart({ data, label, color = C.primary, unit = '' }) {
-  const W = 100;
-  const H = 60;
-  const PAD = 6;
-
-  if (!data || data.length === 0) {
-    return (
-      <div style={{ height: 110, display: 'flex', alignItems: 'center', justifyContent: 'center', color: C.muted, fontSize: '0.8rem' }}>
-        No data yet
-      </div>
-    );
-  }
-
-  if (data.length === 1) {
-    const v = data[0].value;
-    return (
-      <div style={{ height: 110, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 4 }}>
-        <span style={{ fontSize: '1.8rem', fontWeight: 700, color }}>{v}{unit}</span>
-        <span style={{ fontSize: '0.75rem', color: C.muted }}>1 session recorded</span>
-      </div>
-    );
-  }
-
-  const values = data.map((d) => d.value);
-  const min = Math.min(...values);
-  const max = Math.max(...values);
-  const range = max - min || 1;
-
-  const toSvgX = (i) => PAD + (i / (data.length - 1)) * (W - 2 * PAD);
-  const toSvgY = (v) => PAD + (1 - (v - min) / range) * (H - 2 * PAD);
-
-  const points = data.map((d, i) => `${toSvgX(i)},${toSvgY(d.value)}`).join(' ');
-  const areaPoints = [
-    `${toSvgX(0)},${H}`,
-    ...data.map((d, i) => `${toSvgX(i)},${toSvgY(d.value)}`),
-    `${toSvgX(data.length - 1)},${H}`,
-  ].join(' ');
-
-  const latest = values[values.length - 1];
-  const first = values[0];
-  const trend = latest - first;
-  const trendColor = trend >= 0 ? C.success : C.danger;
-  const trendSymbol = trend >= 0 ? '▲' : '▼';
-
-  return (
-    <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', marginBottom: 8 }}>
-        <span style={{ fontSize: '0.75rem', color: C.muted }}>{label}</span>
-        <span style={{ fontSize: '0.8rem', color: trendColor, fontWeight: 600 }}>
-          {trendSymbol} {Math.abs(trend).toFixed(1)}{unit}
-        </span>
-      </div>
-      <svg
-        viewBox={`0 0 ${W} ${H}`}
-        style={{ width: '100%', height: 90, display: 'block', overflow: 'visible' }}
-      >
-        {/* Area fill */}
-        <polygon points={areaPoints} fill={color} opacity={0.08} />
-        {/* Line */}
-        <polyline points={points} fill="none" stroke={color} strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
-        {/* Dots */}
-        {data.map((d, i) => (
-          <circle key={i} cx={toSvgX(i)} cy={toSvgY(d.value)} r="2" fill={color} />
-        ))}
-        {/* Latest value label */}
-        <text
-          x={toSvgX(data.length - 1)}
-          y={toSvgY(latest) - 4}
-          textAnchor="middle"
-          fontSize="5"
-          fill={color}
-          fontWeight="700"
-        >
-          {Math.round(latest)}{unit}
-        </text>
-      </svg>
-      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.68rem', color: C.muted, marginTop: 2 }}>
-        <span>{data[0]?.label || data[0]?.date}</span>
-        <span>{data[data.length - 1]?.label || data[data.length - 1]?.date}</span>
-      </div>
-    </div>
-  );
-}
-
-// ─── SVG Bar Chart ────────────────────────────────────────────────────────────
-
-function BarChart({ data, color = C.teal, unit = '' }) {
-  if (!data || data.length === 0) {
-    return (
-      <div style={{ height: 110, display: 'flex', alignItems: 'center', justifyContent: 'center', color: C.muted, fontSize: '0.8rem' }}>
-        No data yet
-      </div>
-    );
-  }
-
-  const values = data.map((d) => d.value);
-  const maxVal = Math.max(...values, 1);
-  const barW = Math.max(4, Math.floor(200 / data.length) - 2);
-
-  return (
-    <div style={{ display: 'flex', alignItems: 'flex-end', gap: 2, height: 90, paddingBottom: 4 }}>
-      {data.map((d, i) => {
-        const h = Math.round((d.value / maxVal) * 70);
-        return (
-          <div key={i} style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'flex-end' }}>
-            <span style={{ fontSize: '0.6rem', color, fontWeight: 700, marginBottom: 2 }}>
-              {d.value > 0 ? d.value : ''}
-            </span>
-            <div
-              style={{
-                width: '70%',
-                maxWidth: barW,
-                height: `${Math.max(h, 2)}px`,
-                background: `linear-gradient(180deg, ${color} 0%, ${C.primary} 100%)`,
-                borderRadius: '3px 3px 0 0',
-                opacity: 0.85 + 0.15 * (i / data.length),
-              }}
-            />
-          </div>
-        );
-      })}
-    </div>
-  );
 }
 
 // ─── Skeleton ─────────────────────────────────────────────────────────────────
@@ -240,9 +104,9 @@ function EmptyState({ onNavigate }) {
           variant="primary"
           size="md"
           icon={ActivityIcon}
-          onClick={() => onNavigate?.('session')}
+          onClick={() => onNavigate?.('exercises')}
         >
-          Start First Session
+          Browse Exercises
         </Button>
       </div>
     </Card>
@@ -268,18 +132,44 @@ function ErrorState({ message, onRetry }) {
 
 // ─── Main component ───────────────────────────────────────────────────────────
 
-const EXERCISES = ['All Exercises', 'Knee Flexion', 'Shoulder Raise', 'Squat'];
+const SEEDED_EXERCISE_FILTERS = [
+  'All Exercises',
+  'Shoulder Abduction (Scapular Plane)',
+  'Shoulder External Rotation',
+];
+
+const PERIOD_TABS = [
+  { id: 'daily', label: 'Daily (24h)' },
+  { id: 'weekly', label: 'Weekly (7d)' },
+  { id: 'monthly', label: 'Monthly (30d)' },
+  { id: 'all', label: 'All Time' },
+];
+
+function formatDurationLabel(seconds) {
+  const total = Math.max(0, Number(seconds) || 0);
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  if (mins >= 60) {
+    const hrs = Math.floor(mins / 60);
+    return `${hrs}h ${mins % 60}m`;
+  }
+  return `${mins}m ${secs}s`;
+}
 
 const ProgressPage = ({ onNavigate }) => {
   const { isAuthenticated } = useAuth();
 
   // ── State ──
+  const [period, setPeriod] = useState('weekly');
   const [analytics, setAnalytics] = useState(null);
   const [history, setHistory] = useState(null);
   const [loadingAnalytics, setLoadingAnalytics] = useState(true);
   const [loadingHistory, setLoadingHistory] = useState(true);
   const [errorAnalytics, setErrorAnalytics] = useState(null);
   const [errorHistory, setErrorHistory] = useState(null);
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
+  const [pdfError, setPdfError] = useState(null);
+  const [patientApptReport, setPatientApptReport] = useState(null);
 
   const [exerciseFilter, setExerciseFilter] = useState('All Exercises');
   const [historyPage, setHistoryPage] = useState(1);
@@ -287,7 +177,7 @@ const ProgressPage = ({ onNavigate }) => {
 
   const cancelledRef = useRef(false);
 
-  // ── Fetch analytics ──
+  // ── Sync pending offline sessions & fetch analytics ──
   useEffect(() => {
     if (!isAuthenticated) {
       setLoadingAnalytics(false);
@@ -299,12 +189,36 @@ const ProgressPage = ({ onNavigate }) => {
     setLoadingAnalytics(true);
     setErrorAnalytics(null);
 
-    getMyAnalytics()
-      .then((data) => { if (!cancelledRef.current) { setAnalytics(data); setLoadingAnalytics(false); } })
+    syncOfflineSessions({ isAuthenticated })
+      .catch(() => ({ syncedCount: 0 }))
+      .then(() => Promise.all([
+        getMyAnalytics(period),
+        getPatientReports({ period }).catch(() => null),
+      ]))
+      .then(([data, fullReport]) => {
+        if (!cancelledRef.current) {
+          setAnalytics(data);
+          if (fullReport) setPatientApptReport(fullReport);
+          setLoadingAnalytics(false);
+        }
+      })
       .catch((err) => { if (!cancelledRef.current) { setErrorAnalytics(err.message || 'Failed to load analytics.'); setLoadingAnalytics(false); } });
 
     return () => { cancelledRef.current = true; };
-  }, [isAuthenticated, retryKey]);
+  }, [isAuthenticated, period, retryKey]);
+
+  useEffect(() => {
+    if (!isAuthenticated || typeof window === 'undefined') return undefined;
+    const handleOnline = () => {
+      syncOfflineSessions({ isAuthenticated }).then((res) => {
+        if (res?.syncedCount > 0) {
+          setRetryKey((k) => k + 1);
+        }
+      });
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, [isAuthenticated]);
 
   // ── Fetch history ──
   useEffect(() => {
@@ -330,6 +244,19 @@ const ProgressPage = ({ onNavigate }) => {
   const handleFilterChange = (ex) => {
     setExerciseFilter(ex);
     setHistoryPage(1);
+  };
+
+  const handleDownloadPdf = async () => {
+    setDownloadingPdf(true);
+    setPdfError(null);
+    try {
+      const targetPeriod = period === 'all' ? 'monthly' : period;
+      await downloadMyProgressPdf(targetPeriod);
+    } catch (err) {
+      setPdfError(err?.message || 'Unable to generate PDF report right now.');
+    } finally {
+      setDownloadingPdf(false);
+    }
   };
 
   // ── Loading ──
@@ -367,8 +294,8 @@ const ProgressPage = ({ onNavigate }) => {
 
   const a = analytics;
 
-  // ── Empty state ──
-  if (a && a.session_count === 0) {
+  // ── Empty state only when all-time history is completely empty ──
+  if (a && a.session_count === 0 && period === 'all' && (a.prescribed_reps_total ?? 0) === 0) {
     return (
       <div className="dashboard-layout">
         <Sidebar activePage="progress" onNavigate={onNavigate} role="patient" />
@@ -386,6 +313,14 @@ const ProgressPage = ({ onNavigate }) => {
 
   // ── Main view ──
   const totalPages = history ? Math.ceil(history.total / 10) : 1;
+  const exerciseFilterOptions = Array.from(
+    new Set([
+      ...SEEDED_EXERCISE_FILTERS,
+      ...((a?.exercise_breakdown || []).map((ex) => ex.exercise_name).filter(Boolean)),
+    ])
+  );
+  const hasMeasuredQuality = a?.measured_form_accuracy_pct != null;
+  const hasPrescribed = (a?.prescribed_reps_total ?? 0) > 0;
 
   return (
     <div className="dashboard-layout">
@@ -393,64 +328,117 @@ const ProgressPage = ({ onNavigate }) => {
 
       <main className="dashboard-content">
         <PageHeader
-          badge="Live Analytics"
+          badge={`Analytics • ${a?.date_range_label || 'Weekly'}`}
           title="Progress & Analytics"
-          description="Session performance metrics computed from your training history. Not a medical assessment."
+          description="Session performance metrics computed from your stored workout history and prescriptions. Not a medical assessment."
           action={
-            <Button variant="outline" size="sm" icon={RefreshIcon} onClick={handleRetry}>
-              Refresh
-            </Button>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <Button variant="outline" size="sm" icon={RefreshIcon} onClick={handleRetry}>
+                Refresh
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={downloadingPdf}
+                onClick={handleDownloadPdf}
+              >
+                {downloadingPdf ? 'Generating PDF...' : 'Download PDF Report'}
+              </Button>
+            </div>
           }
         />
+
+        <div style={{ marginBottom: 20 }}>
+          <NavigationTabs
+            tabs={PERIOD_TABS}
+            activeTab={period}
+            onTabChange={(nextPeriod) => setPeriod(nextPeriod)}
+          />
+        </div>
+
+        {pdfError && (
+          <div style={{ marginBottom: 16, padding: '10px 14px', borderRadius: 8, background: 'var(--danger-bg)', color: 'var(--danger-text)', fontSize: '0.86rem' }}>
+            {pdfError}
+          </div>
+        )}
+
+        {a?.unavailable_notices?.length > 0 && (
+          <Card style={{ marginBottom: 20, background: 'var(--bg-subtle)' }}>
+            <div style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--text-main)', marginBottom: 6 }}>
+              Data Availability &amp; Routine Notes
+            </div>
+            <ul style={{ margin: 0, paddingLeft: 18, fontSize: '0.82rem', color: 'var(--text-muted)', lineHeight: 1.5 }}>
+              {a.unavailable_notices.map((notice, idx) => (
+                <li key={idx}>{notice}</li>
+              ))}
+            </ul>
+          </Card>
+        )}
 
         {/* ── Summary Cards ── */}
         <div className="dashboard-grid" style={{ marginBottom: 28 }}>
           <div className="col-3">
             <ProgressCard
-              title="Total Sessions"
-              value={String(a?.session_count ?? 0)}
+              title="Completed Sessions"
+              value={String(a?.completed_sessions_count ?? a?.session_count ?? 0)}
               unit="Sessions"
-              trend={`${a?.active_streak_days ?? 0}-day active streak`}
+              trend={
+                (a?.incomplete_sessions_count ?? 0) > 0
+                  ? `${a.incomplete_sessions_count} incomplete / ${a?.missed_routines_count ?? 0} missed days`
+                  : `${a?.active_streak_days ?? 0}-day active streak`
+              }
               trendDirection="positive"
-              progressPercentage={Math.min(100, (a?.session_count ?? 0) * 5)}
+              progressPercentage={Math.min(100, (a?.session_count ?? 0) * 10)}
               icon={CheckCircleIcon}
-              subtitle="Completed exercise sessions"
+              subtitle={`Duration: ${formatDurationLabel(a?.total_duration_seconds ?? 0)}`}
             />
           </div>
           <div className="col-3">
             <ProgressCard
-              title="Total Repetitions"
+              title="Repetitions Volume"
               value={String(a?.total_reps_completed ?? 0)}
-              unit="Reps"
-              trend={`Across ${a?.session_count ?? 0} sessions`}
+              unit={hasPrescribed ? `/ ${a.prescribed_reps_total} Rx` : 'Reps'}
+              trend={
+                hasPrescribed
+                  ? `${a?.reps_completion_pct ?? 0}% of prescribed target`
+                  : `Across ${a?.total_sets_completed ?? 0} sets`
+              }
               trendDirection="positive"
-              progressPercentage={Math.min(100, ((a?.total_reps_completed ?? 0) / 500) * 100)}
+              progressPercentage={Math.min(100, a?.reps_completion_pct ?? ((a?.total_reps_completed ?? 0) / 5))}
               icon={ActivityIcon}
-              subtitle="Cumulative repetitions"
+              subtitle={`${a?.total_sets_completed ?? 0} sets logged`}
             />
           </div>
           <div className="col-3">
             <ProgressCard
-              title="Avg Movement Quality"
-              value={String(Math.round(a?.avg_form_accuracy_pct ?? 0))}
-              unit="%"
-              trend={qualityLabel(a?.avg_form_accuracy_pct ?? 0)}
-              trendDirection={a?.avg_form_accuracy_pct >= 75 ? 'positive' : 'neutral'}
-              progressPercentage={Math.round(a?.avg_form_accuracy_pct ?? 0)}
+              title="Movement Quality"
+              value={hasMeasuredQuality ? String(Math.round(a.measured_form_accuracy_pct)) : '--'}
+              unit={hasMeasuredQuality ? '%' : 'Unavailable'}
+              trend={
+                hasMeasuredQuality
+                  ? `${qualityLabel(a.measured_form_accuracy_pct)} (${a?.measured_quality_sessions_count ?? 0} scored)`
+                  : 'No scored sessions in period'
+              }
+              trendDirection={hasMeasuredQuality && a.measured_form_accuracy_pct >= 75 ? 'positive' : 'neutral'}
+              progressPercentage={hasMeasuredQuality ? Math.round(a.measured_form_accuracy_pct) : 0}
               icon={SparklesIcon}
-              subtitle="Application-defined metric"
+              subtitle="Measured quality mean"
             />
           </div>
           <div className="col-3">
             <ProgressCard
-              title="Performance Score"
-              value={String(Math.round(a?.overall_score ?? 0))}
-              unit="/ 100"
-              trend={`${Math.round(a?.weekly_adherence_pct ?? 0)}% weekly adherence`}
+              title="Consistency & Angle"
+              value={a?.consistency_pct != null ? String(Math.round(a.consistency_pct)) : '--'}
+              unit={a?.consistency_pct != null ? '%' : 'N/A'}
+              trend={
+                a?.peak_angle_degrees != null
+                  ? `Peak joint angle: ${a.peak_angle_degrees}°`
+                  : 'Peak joint angle: Unavailable'
+              }
               trendDirection="positive"
-              progressPercentage={Math.round(a?.overall_score ?? 0)}
+              progressPercentage={a?.consistency_pct != null ? Math.round(a.consistency_pct) : 0}
               icon={BarChartIcon}
-              subtitle="Not a medical or clinical score"
+              subtitle={`Missed scheduled days: ${a?.missed_routines_count ?? 0}`}
             />
           </div>
         </div>
@@ -496,37 +484,58 @@ const ProgressPage = ({ onNavigate }) => {
                 <thead>
                   <tr>
                     <th>Exercise</th>
-                    <th>Sessions</th>
-                    <th>Total Reps</th>
-                    <th>Avg Quality</th>
-                    <th>Best Quality</th>
+                    <th>Status</th>
+                    <th>Sessions (Inc.)</th>
+                    <th>Sets</th>
+                    <th>Reps / Target</th>
+                    <th>Duration</th>
+                    <th>Measured Quality</th>
                     <th>Peak Angle</th>
                     <th>Last Performed</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {a.exercise_breakdown.map((ex) => (
-                    <tr key={ex.exercise_name}>
-                      <td style={{ fontWeight: 600 }}>{ex.exercise_name}</td>
-                      <td>{ex.session_count}</td>
-                      <td>{ex.total_reps}</td>
-                      <td>
-                        <span
-                          className="badge"
-                          style={{
-                            background: qualityColor(ex.avg_form_accuracy_pct) + '22',
-                            color: qualityColor(ex.avg_form_accuracy_pct),
-                            border: `1px solid ${qualityColor(ex.avg_form_accuracy_pct)}44`,
-                          }}
-                        >
-                          {Math.round(ex.avg_form_accuracy_pct)}%
-                        </span>
-                      </td>
-                      <td style={{ color: C.success, fontWeight: 600 }}>{Math.round(ex.best_form_accuracy_pct)}%</td>
-                      <td>{ex.peak_angle_degrees ? `${ex.peak_angle_degrees}°` : '—'}</td>
-                      <td style={{ color: C.muted, fontSize: '0.85rem' }}>{fmtDate(ex.last_performed)}</td>
-                    </tr>
-                  ))}
+                  {a.exercise_breakdown.map((ex) => {
+                    const hasExAcc = ex.measured_form_accuracy_pct != null;
+                    return (
+                      <tr key={ex.exercise_name}>
+                        <td style={{ fontWeight: 600 }}>{ex.exercise_name}</td>
+                        <td>
+                          <span className={`badge ${ex.is_active === false ? 'badge-neutral' : 'badge-success'}`}>
+                            {ex.is_active === false ? 'Historical (Inactive)' : 'Active'}
+                          </span>
+                        </td>
+                        <td>
+                          {ex.completed_sessions_count ?? ex.session_count}
+                          {(ex.incomplete_sessions_count ?? 0) > 0 ? ` (+${ex.incomplete_sessions_count} partial)` : ''}
+                        </td>
+                        <td>{ex.total_sets ?? 0}</td>
+                        <td>
+                          {ex.total_reps}
+                          {ex.prescribed_reps_total ? ` / ${ex.prescribed_reps_total}` : ''}
+                        </td>
+                        <td>{formatDurationLabel(ex.total_duration_seconds ?? 0)}</td>
+                        <td>
+                          {hasExAcc ? (
+                            <span
+                              className="badge"
+                              style={{
+                                background: qualityColor(ex.measured_form_accuracy_pct) + '22',
+                                color: qualityColor(ex.measured_form_accuracy_pct),
+                                border: `1px solid ${qualityColor(ex.measured_form_accuracy_pct)}44`,
+                              }}
+                            >
+                              {Math.round(ex.measured_form_accuracy_pct)}%
+                            </span>
+                          ) : (
+                            <span className="badge badge-neutral">Unavailable</span>
+                          )}
+                        </td>
+                        <td>{ex.peak_angle_degrees != null ? `${ex.peak_angle_degrees}°` : 'Unavailable'}</td>
+                        <td style={{ color: C.muted, fontSize: '0.85rem' }}>{fmtDate(ex.last_performed)}</td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -539,7 +548,7 @@ const ProgressPage = ({ onNavigate }) => {
           subtitle="Complete record of your exercise sessions"
           action={
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              {EXERCISES.map((ex) => (
+              {exerciseFilterOptions.map((ex) => (
                 <button
                   key={ex}
                   onClick={() => handleFilterChange(ex)}
@@ -598,12 +607,22 @@ const ProgressPage = ({ onNavigate }) => {
                           <span
                             className="badge"
                             style={{
-                              background: qualityColor(s.average_form_accuracy_pct) + '22',
-                              color: qualityColor(s.average_form_accuracy_pct),
-                              border: `1px solid ${qualityColor(s.average_form_accuracy_pct)}44`,
+                              background: s.performance_label === 'Unavailable'
+                                ? 'rgba(148, 163, 184, 0.18)'
+                                : qualityColor(s.average_form_accuracy_pct) + '22',
+                              color: s.performance_label === 'Unavailable'
+                                ? C.muted
+                                : qualityColor(s.average_form_accuracy_pct),
+                              border: `1px solid ${
+                                s.performance_label === 'Unavailable'
+                                  ? C.border
+                                  : qualityColor(s.average_form_accuracy_pct) + '44'
+                              }`,
                             }}
                           >
-                            {Math.round(s.average_form_accuracy_pct)}%
+                            {s.performance_label === 'Unavailable'
+                              ? '--'
+                              : `${Math.round(s.average_form_accuracy_pct)}%`}
                           </span>
                         </td>
                         <td style={{ fontWeight: 600 }}>
@@ -656,6 +675,44 @@ const ProgressPage = ({ onNavigate }) => {
             </>
           )}
         </Card>
+
+        {/* Patient Appointment History Summary (Phase 23) */}
+        {patientApptReport && (
+          <Card
+            title="My Appointment History"
+            subtitle={`Total: ${patientApptReport.appointment_summary?.total ?? 0} • Upcoming: ${patientApptReport.appointment_summary?.upcoming_count ?? 0} • Completed: ${patientApptReport.appointment_summary?.completed_count ?? 0} • Cancelled: ${patientApptReport.appointment_summary?.cancelled_count ?? 0}`}
+            badge={<CalendarIcon size={16} />}
+          >
+            {(patientApptReport.appointments || []).length === 0 ? (
+              <div style={{ padding: '1rem', textAlign: 'center', color: C.muted, fontSize: '0.86rem' }}>
+                No appointments recorded yet.
+              </div>
+            ) : (
+              <div className="data-table-wrapper">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Date &amp; Time</th>
+                      <th>Physiotherapist</th>
+                      <th>Type &amp; Reason</th>
+                      <th>Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {patientApptReport.appointments.slice(0, 10).map((ap) => (
+                      <tr key={ap.id}>
+                        <td style={{ whiteSpace: 'nowrap' }}>{ap.appointment_date} • {ap.start_time}–{ap.end_time}</td>
+                        <td>{ap.therapist_name}</td>
+                        <td>{formatAppointmentType(ap.appointment_type)} — {ap.reason}</td>
+                        <td>{getAppointmentStatusBadge(ap.status)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </Card>
+        )}
 
         {/* Disclaimer */}
         <p style={{ fontSize: '0.73rem', color: C.muted, marginTop: 24, textAlign: 'center', maxWidth: 640, margin: '24px auto 0' }}>

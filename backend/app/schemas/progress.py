@@ -1,11 +1,21 @@
 """Pydantic response schemas for progress/analytics endpoints."""
 
 from datetime import datetime
-from typing import List, Optional
+from enum import Enum
+from typing import Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
 from backend.app.schemas.session import SessionResponse
+
+
+class AnalyticsPeriod(str, Enum):
+    """Supported reporting periods for rehabilitation progress analytics."""
+
+    DAILY = "daily"
+    WEEKLY = "weekly"
+    MONTHLY = "monthly"
+    ALL = "all"
 
 
 class ProgressSummaryResponse(BaseModel):
@@ -47,13 +57,29 @@ class ExerciseAnalyticsSummary(BaseModel):
     """Aggregated performance metrics for one exercise type."""
 
     exercise_name: str
+    exercise_slug: Optional[str] = None
+    is_active: bool = True
     session_count: int = Field(..., description="Sessions performed for this exercise")
+    completed_sessions_count: int = Field(default=0, description="Completed sessions count")
+    incomplete_sessions_count: int = Field(default=0, description="Incomplete or partial sessions count")
+    missed_routines_count: int = Field(default=0, description="Missed scheduled routine days in reporting window")
+    total_sets: int = Field(default=0, description="Total sets completed for this exercise")
     total_reps: int = Field(..., description="Total repetitions for this exercise")
-    avg_form_accuracy_pct: float = Field(..., description="Average form accuracy across sessions")
+    prescribed_reps_total: Optional[int] = Field(default=None, description="Target prescribed repetitions across period")
+    prescribed_sets_total: Optional[int] = Field(default=None, description="Target prescribed sets across period")
+    completion_rate_pct: Optional[float] = Field(default=None, description="Completed vs prescribed repetition ratio")
+    total_duration_seconds: int = Field(default=0, description="Total recorded active duration in seconds")
+    avg_duration_seconds: int = Field(default=0, description="Average session duration in seconds")
+    avg_form_accuracy_pct: float = Field(..., description="Average form accuracy across scored sessions")
+    measured_form_accuracy_pct: Optional[float] = Field(
+        default=None, description="Measured accuracy mean (None when no scored sessions exist)"
+    )
     best_form_accuracy_pct: float = Field(..., description="Best single-session form accuracy")
     peak_angle_degrees: Optional[float] = Field(
         default=None, description="Best peak angle achieved"
     )
+    measured_quality_count: int = Field(default=0, description="Sessions with measured movement-quality score")
+    measured_angle_count: int = Field(default=0, description="Sessions with measured peak joint angle")
     last_performed: Optional[str] = Field(
         default=None, description="ISO datetime of most recent session"
     )
@@ -64,10 +90,14 @@ class SessionHistoryItem(BaseModel):
 
     id: str
     exercise_name: str
+    exercise_slug: Optional[str] = None
     sets_completed: int
     reps_completed: int
+    duration_seconds: int = 0
     average_form_accuracy_pct: float
+    measured_accuracy_pct: Optional[float] = None
     peak_angle_degrees: Optional[float] = None
+    is_incomplete: bool = False
     notes: Optional[str] = None
     created_at: str = Field(..., description="ISO datetime string")
     performance_label: str = Field(
@@ -88,14 +118,29 @@ class SessionHistoryResponse(BaseModel):
 
 
 class DetailedProgressResponse(BaseModel):
-    """Full analytics summary used by the Phase 15 Progress Page."""
+    """Full analytics summary used by the Progress Page across reporting periods."""
 
     patient_id: str
+    period: str = Field(default="all", description="Reporting period: daily | weekly | monthly | all")
+    date_range_label: str = Field(default="All Time", description="Human-readable reporting window")
     # Core counts
     session_count: int
+    completed_sessions_count: int = 0
+    incomplete_sessions_count: int = 0
+    missed_routines_count: int = 0
+    total_sets_completed: int = 0
     total_reps_completed: int
+    prescribed_reps_total: int = 0
+    prescribed_sets_total: int = 0
+    reps_completion_pct: Optional[float] = None
+    consistency_pct: Optional[float] = None
+    total_duration_seconds: int = 0
+    avg_duration_seconds: int = 0
     # Accuracy metrics
     avg_form_accuracy_pct: float
+    measured_form_accuracy_pct: Optional[float] = None
+    measured_quality_sessions_count: int = 0
+    measured_angle_sessions_count: int = 0
     peak_angle_degrees: Optional[float] = None
     # Adherence and streak
     weekly_adherence_pct: float
@@ -108,7 +153,7 @@ class DetailedProgressResponse(BaseModel):
     # Trend data for charts (last 30 sessions max)
     quality_trend: List[AnalyticsTrendPoint] = Field(
         default_factory=list,
-        description="Form accuracy over time for chart rendering",
+        description="Measured form accuracy over time for chart rendering",
     )
     reps_trend: List[AnalyticsTrendPoint] = Field(
         default_factory=list,
@@ -119,10 +164,18 @@ class DetailedProgressResponse(BaseModel):
         default_factory=list,
         description="Performance summary grouped by exercise",
     )
-    # Recent 5 sessions
+    # Recent sessions
     recent_sessions: List[SessionHistoryItem] = Field(
         default_factory=list,
-        description="Last 5 sessions for the quick-view table",
+        description="Recent sessions in the reporting period",
+    )
+    unavailable_notices: List[str] = Field(
+        default_factory=list,
+        description="Explicit notices describing missing/unavailable metrics or incomplete sessions",
+    )
+    metrics_availability: Dict[str, str] = Field(
+        default_factory=dict,
+        description="Availability status ('measured' | 'unavailable') per metric category",
     )
     disclaimer: str = Field(
         default=(

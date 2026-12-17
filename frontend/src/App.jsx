@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import Navbar from './components/common/Navbar';
 import LandingPage from './pages/LandingPage';
+import AboutPage from './pages/AboutPage';
 import LoginPage from './pages/LoginPage';
 import RegisterPage from './pages/RegisterPage';
 import AdminDashboardPage from './pages/AdminDashboardPage';
@@ -10,8 +11,59 @@ import ExerciseSessionPage from './pages/ExerciseSessionPage';
 import SessionResultsPage from './pages/SessionResultsPage';
 import ProgressPage from './pages/ProgressPage';
 import PhysioDashboardPage from './pages/PhysioDashboardPage';
+import NotificationsPage from './pages/NotificationsPage';
+import PatientAppShell from './components/patient/PatientAppShell';
 import { AuthProvider, useAuth } from './context/AuthContext';
-import { VALID_PAGES, resolveAccessiblePage } from './utils/roles';
+import { NotificationProvider } from './context/NotificationContext';
+import {
+  PUBLIC_PAGES,
+  VALID_PAGES,
+  isPatientRole,
+  resolveAccessiblePage,
+  resolveLoginRoleHint,
+} from './utils/roles';
+
+const ACTIVE_SESSION_STORAGE_KEY = 'rehab_active_exercise';
+const LOGIN_ROLE_HINT_STORAGE_KEY = 'rehab_login_role_hint';
+
+function readStoredLoginRoleHint() {
+  try {
+    const raw = window.sessionStorage?.getItem(LOGIN_ROLE_HINT_STORAGE_KEY);
+    return resolveLoginRoleHint('login', null, raw || 'patient');
+  } catch {
+    return 'patient';
+  }
+}
+
+function persistLoginRoleHint(role) {
+  try {
+    const safeRole = resolveLoginRoleHint('login', { role }, 'patient');
+    window.sessionStorage?.setItem(LOGIN_ROLE_HINT_STORAGE_KEY, safeRole);
+  } catch {
+    // ignore storage failures
+  }
+}
+
+function readStoredSessionExercise() {
+  try {
+    const raw = window.sessionStorage?.getItem(ACTIVE_SESSION_STORAGE_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function persistSessionExercise(payload) {
+  try {
+    if (payload) {
+      window.sessionStorage?.setItem(ACTIVE_SESSION_STORAGE_KEY, JSON.stringify(payload));
+    } else {
+      window.sessionStorage?.removeItem(ACTIVE_SESSION_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage failures
+  }
+}
 
 function getHashPage() {
   const hash = window.location.hash.replace('#', '').trim();
@@ -22,37 +74,70 @@ function getHashPage() {
 }
 
 function AppContent() {
-  const { user, isAuthenticated } = useAuth();
+  const { user, isAuthenticated, verifyingAuth } = useAuth();
   const [activePage, setActivePage] = useState(getHashPage);
   // Structured session results passed from ExerciseSessionPage -> SessionResultsPage
   const [sessionResults, setSessionResults] = useState(null);
-  // Phase 17: Prescription payload passed from PatientDashboard -> ExerciseSessionPage
-  const [sessionPrescription, setSessionPrescription] = useState(null);
+  // Phase 17 & Phase 7: Selected exercise or prescription preserved across navigation
+  const [sessionPrescription, setSessionPrescription] = useState(readStoredSessionExercise);
+  const [loginRoleHint, setLoginRoleHint] = useState(readStoredLoginRoleHint);
+  const [loginNavVersion, setLoginNavVersion] = useState(0);
+  const [roleSelectNotice, setRoleSelectNotice] = useState(null);
 
   const effectivePage = resolveAccessiblePage(activePage, isAuthenticated, user?.role);
+  const derivedRoleSelectNotice =
+    roleSelectNotice ||
+    (!verifyingAuth && !isAuthenticated && activePage === 'exercises'
+      ? 'Sign in required to browse active exercises. Select your role below.'
+      : null);
 
-  // Keep URL hash synchronized with derived authorized page
+  // Keep URL hash synchronized with derived authorized page once auth verification settles
   useEffect(() => {
+    if (verifyingAuth) return;
     const currentHash = window.location.hash.replace('#', '').trim();
     if (currentHash !== effectivePage) {
       window.location.hash = effectivePage;
     }
-  }, [effectivePage]);
+  }, [effectivePage, verifyingAuth]);
 
   // Sync state to URL hash; optionally accept a results or prescription payload
   const navigateTo = useCallback(
     (page, payload = null) => {
-      const targetPage = resolveAccessiblePage(page, isAuthenticated, user?.role);
+      if (!isAuthenticated && (page === 'role-select' || page === 'exercises')) {
+        const notice =
+          page === 'exercises' || payload?.reason === 'exercises'
+            ? 'Sign in required to browse active exercises. Select your role below.'
+            : 'Choose your role below to sign in to your workspace.';
+        setRoleSelectNotice(notice);
+        setActivePage('role-select');
+        if (window.location.hash.replace('#', '').trim() !== 'role-select') {
+          window.location.hash = 'role-select';
+        }
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        return;
+      }
 
+      const targetPage = resolveAccessiblePage(page, isAuthenticated, user?.role);
+      setRoleSelectNotice(null);
+
+      if (targetPage === 'login') {
+        const nextHint = resolveLoginRoleHint(page, payload, 'patient');
+        setLoginRoleHint(nextHint);
+        persistLoginRoleHint(nextHint);
+        setLoginNavVersion((v) => v + 1);
+      }
       if (targetPage === 'session-results' && payload) {
         setSessionResults(payload);
       }
-      // Phase 17: When navigating to session from prescription, store prescription config
-      if (targetPage === 'session' && payload && payload.exercise_slug) {
-        setSessionPrescription(payload);
-      } else if (targetPage === 'session' && !payload) {
-        // Clear prescription when starting a free (non-prescribed) session
-        setSessionPrescription(null);
+      // Preserve selected exercise or prescription when starting or repeating a session
+      if (targetPage === 'session' && payload) {
+        if (payload.clearSelection) {
+          setSessionPrescription(null);
+          persistSessionExercise(null);
+        } else if (payload.exercise_slug || payload.exercise_id) {
+          setSessionPrescription(payload);
+          persistSessionExercise(payload);
+        }
       }
 
       setActivePage(targetPage);
@@ -68,7 +153,21 @@ function AppContent() {
   useEffect(() => {
     const handleHashChange = () => {
       const requested = getHashPage();
+      if (verifyingAuth) {
+        setActivePage(requested);
+        return;
+      }
       const authorized = resolveAccessiblePage(requested, isAuthenticated, user?.role);
+      if (!isAuthenticated && requested === 'exercises') {
+        setRoleSelectNotice('Sign in required to browse active exercises. Select your role below.');
+      } else {
+        setRoleSelectNotice(null);
+      }
+      if (authorized === 'login') {
+        const nextHint = resolveLoginRoleHint(requested, null, readStoredLoginRoleHint());
+        setLoginRoleHint(nextHint);
+        persistLoginRoleHint(nextHint);
+      }
       setActivePage(authorized);
       if (authorized !== requested) {
         window.location.hash = authorized;
@@ -77,20 +176,61 @@ function AppContent() {
 
     window.addEventListener('hashchange', handleHashChange);
     return () => window.removeEventListener('hashchange', handleHashChange);
-  }, [isAuthenticated, user?.role]);
+  }, [isAuthenticated, user?.role, verifyingAuth]);
 
   const renderCurrentPage = () => {
+    if (verifyingAuth && !PUBLIC_PAGES.includes(activePage)) {
+      return (
+        <div
+          style={{
+            minHeight: '60vh',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            color: 'var(--text-muted)',
+            fontWeight: 500,
+          }}
+        >
+          Verifying authenticated session…
+        </div>
+      );
+    }
+
     switch (effectivePage) {
       case 'landing':
-        return <LandingPage onNavigate={navigateTo} />;
+        return <LandingPage onNavigate={navigateTo} roleSelectNotice={derivedRoleSelectNotice} />;
+      case 'about':
+        return <AboutPage onNavigate={navigateTo} />;
+      case 'role-select':
+        return <LandingPage onNavigate={navigateTo} roleSelectNotice={derivedRoleSelectNotice} roleSelectOnly />;
       case 'login':
-        return <LoginPage onNavigate={navigateTo} />;
+        return (
+          <LoginPage
+            key={`${loginRoleHint}-${loginNavVersion}`}
+            onNavigate={navigateTo}
+            initialRole={loginRoleHint}
+          />
+        );
       case 'register':
         return <RegisterPage onNavigate={navigateTo} />;
       case 'admin-dashboard':
-        return <AdminDashboardPage onNavigate={navigateTo} />;
+        return <AdminDashboardPage key="admin-dashboard" onNavigate={navigateTo} initialTab="overview" />;
+      case 'admin-exercises':
+        return <AdminDashboardPage key="admin-exercises" onNavigate={navigateTo} initialTab="exercises" />;
+      case 'admin-appointments':
+        return <AdminDashboardPage key="admin-appointments" onNavigate={navigateTo} initialTab="appointments" />;
+      case 'admin-billing':
+        return <AdminDashboardPage key="admin-billing" onNavigate={navigateTo} initialTab="billing" />;
+      case 'admin-clinic-settings':
+        return <AdminDashboardPage key="admin-clinic-settings" onNavigate={navigateTo} initialTab="clinic" />;
+      case 'admin-reports':
+        return <AdminDashboardPage key="admin-reports" onNavigate={navigateTo} initialTab="reports" />;
       case 'patient-dashboard':
-        return <PatientDashboard onNavigate={navigateTo} />;
+        return <PatientDashboard key="patient-dashboard" onNavigate={navigateTo} initialTab="overview" />;
+      case 'patient-appointments':
+        return <PatientDashboard key="patient-appointments" onNavigate={navigateTo} initialTab="appointments" />;
+      case 'patient-billing':
+        return <PatientDashboard key="patient-billing" onNavigate={navigateTo} initialTab="billing" />;
       case 'exercises':
         return <ExerciseListPage onNavigate={navigateTo} />;
       case 'session':
@@ -102,93 +242,39 @@ function AppContent() {
             onNavigate={navigateTo}
             onRestart={() => {
               setSessionResults(null);
-              navigateTo('session');
+              navigateTo('session', sessionPrescription);
             }}
           />
         );
       case 'progress':
         return <ProgressPage onNavigate={navigateTo} />;
       case 'physio-dashboard':
-        return <PhysioDashboardPage onNavigate={navigateTo} />;
+        return <PhysioDashboardPage key="physio-dashboard" onNavigate={navigateTo} initialTab="roster" />;
+      case 'physio-appointments':
+        return <PhysioDashboardPage key="physio-appointments" onNavigate={navigateTo} initialTab="appointments" />;
+      case 'physio-reports':
+        return <PhysioDashboardPage key="physio-reports" onNavigate={navigateTo} initialTab="reports" />;
+      case 'notifications':
+        return <NotificationsPage onNavigate={navigateTo} />;
       default:
         return <LandingPage onNavigate={navigateTo} />;
     }
   };
 
+  const isPatientAppMode = Boolean(
+    isAuthenticated && isPatientRole(user?.role) && !PUBLIC_PAGES.includes(effectivePage)
+  );
+
+  if (isPatientAppMode) {
+    return (
+      <PatientAppShell activePage={effectivePage} onNavigate={navigateTo}>
+        {renderCurrentPage()}
+      </PatientAppShell>
+    );
+  }
+
   return (
     <div className="app-root">
-      {/* Development-only Quick Navigator Bar (excluded from production builds) */}
-      {import.meta.env.DEV && (
-        <div className="demo-quickbar">
-          <div className="demo-quickbar-left">
-            <span className="demo-quickbar-tag">Dev Mode</span>
-            <span>Switch Page View:</span>
-          </div>
-          <div className="demo-quickbar-buttons">
-            <button
-              className={`demo-quick-btn ${effectivePage === 'landing' ? 'active' : ''}`}
-              onClick={() => navigateTo('landing')}
-            >
-              1. Landing
-            </button>
-            <button
-              className={`demo-quick-btn ${effectivePage === 'login' ? 'active' : ''}`}
-              onClick={() => navigateTo('login')}
-            >
-              2. Login
-            </button>
-            <button
-              className={`demo-quick-btn ${effectivePage === 'register' ? 'active' : ''}`}
-              onClick={() => navigateTo('register')}
-            >
-              3. Register
-            </button>
-            <button
-              className={`demo-quick-btn ${effectivePage === 'patient-dashboard' ? 'active' : ''}`}
-              onClick={() => navigateTo('patient-dashboard')}
-            >
-              4. Patient Dashboard
-            </button>
-            <button
-              className={`demo-quick-btn ${effectivePage === 'exercises' ? 'active' : ''}`}
-              onClick={() => navigateTo('exercises')}
-            >
-              5. Exercise Page
-            </button>
-            <button
-              className={`demo-quick-btn ${effectivePage === 'session' ? 'active' : ''}`}
-              onClick={() => navigateTo('session')}
-            >
-              6. Exercise Session
-            </button>
-            <button
-              className={`demo-quick-btn ${effectivePage === 'session-results' ? 'active' : ''}`}
-              onClick={() => navigateTo('session-results')}
-            >
-              7. Session Results
-            </button>
-            <button
-              className={`demo-quick-btn ${effectivePage === 'progress' ? 'active' : ''}`}
-              onClick={() => navigateTo('progress')}
-            >
-              8. Progress Page
-            </button>
-            <button
-              className={`demo-quick-btn ${effectivePage === 'physio-dashboard' ? 'active' : ''}`}
-              onClick={() => navigateTo('physio-dashboard')}
-            >
-              9. Physio Dashboard
-            </button>
-            <button
-              className={`demo-quick-btn ${effectivePage === 'admin-dashboard' ? 'active' : ''}`}
-              onClick={() => navigateTo('admin-dashboard')}
-            >
-              10. Admin Dashboard
-            </button>
-          </div>
-        </div>
-      )}
-
       {/* Main Top Navigation */}
       <Navbar activePage={effectivePage} onNavigate={navigateTo} />
 
@@ -201,7 +287,9 @@ function AppContent() {
 function App() {
   return (
     <AuthProvider>
-      <AppContent />
+      <NotificationProvider>
+        <AppContent />
+      </NotificationProvider>
     </AuthProvider>
   );
 }

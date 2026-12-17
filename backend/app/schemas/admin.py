@@ -4,6 +4,7 @@ from datetime import datetime
 from typing import List, Optional
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from backend.app.models.patient import AffectedSide
 from backend.app.models.user import UserRole, UserStatus
 from backend.app.schemas.auth import UserResponse
 
@@ -128,3 +129,127 @@ class AdminAssignPatientRequest(BaseModel):
     therapist_user_id: str = Field(..., min_length=1, description="Clinician user ID or therapist profile ID")
     injury_condition: Optional[str] = Field(default=None, max_length=200)
     protocol_stage: Optional[str] = Field(default=None, max_length=120)
+
+
+class AdminPatientUpdateRequest(BaseModel):
+    """Permitted fields for updating a patient account and clinical profile."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    full_name: Optional[str] = Field(default=None, min_length=2, max_length=100)
+    is_active: Optional[bool] = None
+    status: Optional[UserStatus] = None
+    injury_condition: Optional[str] = Field(default=None, max_length=200)
+    affected_side: Optional[AffectedSide] = None
+    protocol_stage: Optional[str] = Field(default=None, max_length=120)
+
+    @field_validator("full_name", "injury_condition", "protocol_stage", mode="before")
+    @classmethod
+    def strip_text_fields(cls, v: Optional[str]) -> Optional[str]:
+        if isinstance(v, str):
+            return v.strip()
+        return v
+
+
+class AdminTherapistUpdateRequest(BaseModel):
+    """Permitted fields for updating a clinician account and profile."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    full_name: Optional[str] = Field(default=None, min_length=2, max_length=100)
+    is_active: Optional[bool] = None
+    status: Optional[UserStatus] = None
+    license_number: Optional[str] = Field(default=None, max_length=80)
+    specialty: Optional[str] = Field(default=None, max_length=160)
+    clinic_organization: Optional[str] = Field(default=None, max_length=160)
+    is_accepting_patients: Optional[bool] = None
+
+    @field_validator("full_name", "license_number", "specialty", "clinic_organization", mode="before")
+    @classmethod
+    def strip_clinician_fields(cls, v: Optional[str]) -> Optional[str]:
+        if isinstance(v, str):
+            return v.strip()
+        return v
+
+
+class AdminSessionItem(BaseModel):
+    """Read-only clinic rehabilitation session monitor record."""
+
+    id: str
+    patient_id: str
+    patient_name: str = "Patient"
+    therapist_name: Optional[str] = None
+    exercise_name: str
+    exercise_slug: Optional[str] = None
+    reps_completed: int = 0
+    sets_completed: int = 0
+    duration_seconds: int = 0
+    is_incomplete: bool = False
+    average_form_accuracy_pct: Optional[float] = None
+    peak_angle_degrees: Optional[float] = None
+    created_at: Optional[datetime] = None
+
+
+class AdminSessionListResponse(BaseModel):
+    """Clinic-wide rehabilitation sessions list."""
+
+    sessions: List[AdminSessionItem] = Field(default_factory=list)
+    total: int = 0
+
+
+class AdminExerciseUsageItem(BaseModel):
+    """Clinic-wide utilization & performance summary for one exercise."""
+
+    exercise_name: str
+    exercise_slug: Optional[str] = None
+    is_active: bool = True
+    completed_sessions: int = 0
+    incomplete_sessions: int = 0
+    total_reps: int = 0
+    total_sets: int = 0
+    total_duration_seconds: int = 0
+    measured_form_accuracy_pct: Optional[float] = None
+    peak_angle_degrees: Optional[float] = None
+    active_prescriptions_count: int = 0
+
+
+class AdminTherapistActivityItem(BaseModel):
+    """Clinician caseload and clinic activity summary for a reporting period."""
+
+    therapist_user_id: str
+    full_name: str
+    email: str
+    role: UserRole
+    is_active: bool = True
+    assigned_patients_count: int = 0
+    active_prescriptions_count: int = 0
+    sessions_in_period: int = 0
+
+
+class AdminAnalyticsResponse(BaseModel):
+    """Clinic-level rehabilitation analytics across a reporting window."""
+
+    period: str = "weekly"
+    date_range_label: str = "Last 7 Days"
+    total_users: int = 0
+    active_users: int = 0
+    total_patients: int = 0
+    active_patients_in_period: int = 0
+    unassigned_patients: int = 0
+    total_physiotherapists: int = 0
+    active_physiotherapists_in_period: int = 0
+    completed_sessions_count: int = 0
+    incomplete_sessions_count: int = 0
+    total_reps_completed: int = 0
+    total_sets_completed: int = 0
+    total_duration_seconds: int = 0
+    active_prescriptions_count: int = 0
+    measured_form_accuracy_pct: Optional[float] = None
+    peak_angle_degrees: Optional[float] = None
+    exercise_usage: List[AdminExerciseUsageItem] = Field(default_factory=list)
+    therapist_activity: List[AdminTherapistActivityItem] = Field(default_factory=list)
+    unavailable_notices: List[str] = Field(default_factory=list)
+    disclaimer: str = (
+        "Clinic operational analytics derived from stored MongoDB records. "
+        "Not a clinical efficacy or medical recovery measure."
+    )

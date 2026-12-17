@@ -29,24 +29,34 @@ const SessionResultsPage = ({
   onNavigate,
   onRestart,
 }) => {
-  // Fallback defaults if accessed directly
-  const data = results || {
-    exercise_name: 'Seated Knee Extension',
-    completed_reps: 12,
-    target_reps: 12,
-    duration: '04:15',
-    movement_score: 88,
-    key_feedback: [
-      'Good range of motion',
-      'Movement was consistent',
-      'Great consistency. Continue following your prescribed plan.',
-    ],
-    completion_status: 'COMPLETED',
-    disclaimer:
-      'Application-defined exercise performance metric. Not a medical diagnosis or clinical recovery score.',
-  };
+  if (!results) {
+    return (
+      <div className="dashboard-layout">
+        <Sidebar activePage="session" onNavigate={onNavigate} />
+        <main className="dashboard-content">
+          <Card style={{ maxWidth: 520, margin: '48px auto', textAlign: 'center', padding: 32 }}>
+            <AlertCircleIcon size={36} style={{ color: 'var(--text-muted)', marginBottom: 12 }} />
+            <h2 style={{ margin: '0 0 8px' }}>No Completed Session Results</h2>
+            <p style={{ color: 'var(--text-muted)', marginBottom: 20 }}>
+              Complete or exit an active AI exercise session to view your recorded repetition telemetry and movement summary.
+            </p>
+            <div style={{ display: 'flex', gap: 10, justifyContent: 'center', flexWrap: 'wrap' }}>
+              <Button variant="primary" onClick={() => onNavigate('exercises')}>
+                Browse Exercises
+              </Button>
+              <Button variant="outline" onClick={() => onNavigate('progress')}>
+                View Stored Progress
+              </Button>
+            </div>
+          </Card>
+        </main>
+      </div>
+    );
+  }
 
+  const data = results;
   const isCancelled = data.completion_status === 'CANCELLED';
+  const hasMovementScore = typeof data.movement_score === 'number';
 
   return (
     <div className="dashboard-layout">
@@ -114,12 +124,20 @@ const SessionResultsPage = ({
                 {isCancelled ? 'SESSION CANCELLED' : 'SESSION COMPLETE'}
               </div>
               <h2 style={{ fontSize: '1.6rem', fontWeight: 800, margin: 0, color: 'var(--text-main)' }}>
-                {isCancelled ? 'Session Finished Early' : 'Outstanding Effort! Routine Completed.'}
+                {isCancelled
+                  ? 'Session Finished Early'
+                  : data.no_movement_detected
+                  ? 'Session Ended — No Movement Detected'
+                  : 'Routine Completed'}
               </h2>
               <p style={{ margin: '4px 0 0 0', fontSize: '0.9rem', color: 'var(--text-muted)' }}>
                 {isCancelled
-                  ? 'Your partial movements were logged. Rest and resume your prescribed exercise when ready.'
-                  : 'Your therapeutic repetition telemetry and movement quality have been safely saved.'}
+                  ? 'Session cancelled before completion.'
+                  : data.no_movement_detected
+                  ? 'No completed repetitions or tracked joint movement were detected, so nothing was saved to your history.'
+                  : data.is_offline
+                  ? 'Database offline — your session telemetry was queued locally.'
+                  : 'Your recorded repetition telemetry and available movement metrics have been saved.'}
               </p>
             </div>
           </div>
@@ -145,9 +163,11 @@ const SessionResultsPage = ({
                   </span>
                 </div>
                 <div style={{ fontSize: '0.82rem', color: 'var(--text-muted)', marginTop: 6 }}>
-                  {data.completed_reps >= data.target_reps
-                    ? '100% Target Goal Met'
-                    : `${Math.round((data.completed_reps / data.target_reps) * 100)}% Prescribed Target`}
+                  {data.target_reps > 0 && (data.completed_sets ?? 0) >= (data.target_sets ?? 1) && data.completed_reps >= (data.total_target_reps ?? data.target_reps)
+                    ? `Target Completed (${data.completed_sets ?? 1}/${data.target_sets ?? 1} sets)`
+                    : data.target_reps > 0
+                    ? `${data.completed_sets ?? 0}/${data.target_sets ?? 1} sets · ${data.completed_reps}/${data.total_target_reps ?? data.target_reps} total target reps`
+                    : 'Repetitions Recorded'}
                 </div>
               </div>
             </Card>
@@ -159,15 +179,19 @@ const SessionResultsPage = ({
                   Movement Score
                 </div>
                 <div style={{ fontSize: '2.8rem', fontWeight: 800, color: 'var(--primary-600)', lineHeight: 1.1, marginTop: 8 }}>
-                  {data.movement_score}{' '}
-                  <span style={{ fontSize: '1.3rem', color: 'var(--text-muted)', fontWeight: 500 }}>
-                    / 100
-                  </span>
+                  {hasMovementScore ? data.movement_score : '--'}{' '}
+                  {hasMovementScore && (
+                    <span style={{ fontSize: '1.3rem', color: 'var(--text-muted)', fontWeight: 500 }}>
+                      / 100
+                    </span>
+                  )}
                 </div>
                 <div style={{ fontSize: '0.82rem', color: 'var(--text-muted)', marginTop: 6 }}>
-                  {data.movement_score >= 85
-                    ? 'Excellent Biomechanical Quality'
-                    : 'Controlled Form Accuracy'}
+                  {!hasMovementScore
+                    ? 'Not evaluated (no scored reps)'
+                    : data.movement_score >= 85
+                    ? 'High Movement Control'
+                    : 'Recorded Form Score'}
                 </div>
               </div>
             </Card>
@@ -182,7 +206,9 @@ const SessionResultsPage = ({
                   {data.duration}
                 </div>
                 <div style={{ fontSize: '0.82rem', color: 'var(--text-muted)', marginTop: 6 }}>
-                  Active Time Under Tension
+                  {data.peak_angle_degrees != null
+                    ? `Measured Peak Angle: ${data.peak_angle_degrees}°`
+                    : 'Peak Joint Angle: Unavailable'}
                 </div>
               </div>
             </Card>
@@ -209,7 +235,7 @@ const SessionResultsPage = ({
               ))}
             </ul>
 
-            {/* Quote banner */}
+            {/* Session status note */}
             <div
               style={{
                 marginTop: 16,
@@ -222,7 +248,11 @@ const SessionResultsPage = ({
                 borderLeft: '3px solid var(--primary-600)',
               }}
             >
-              "Great consistency. Continue following your prescribed plan."
+              {data.no_movement_detected
+                ? 'No completed repetitions or tracked movement were measured in this session.'
+                : isCancelled
+                ? 'Session ended before all prescribed sets were finished. Only measured repetitions are recorded.'
+                : 'Measured session metrics are stored for your physiotherapist to review.'}
             </div>
           </Card>
 

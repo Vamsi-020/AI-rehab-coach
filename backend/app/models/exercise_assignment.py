@@ -5,6 +5,7 @@ from enum import Enum
 from typing import Optional
 from pydantic import Field
 from backend.app.models.base import MongoBaseModel, PyObjectId
+from backend.app.models.patient import AffectedSide
 
 
 class AssignmentStatus(str, Enum):
@@ -21,6 +22,9 @@ class ExerciseAssignmentModel(MongoBaseModel):
     patient_id: PyObjectId = Field(..., description="Target Patient ID")
     therapist_id: PyObjectId = Field(..., description="Prescribing Therapist ID")
     exercise_id: PyObjectId = Field(..., description="Catalog Exercise ID")
+    affected_side: Optional[AffectedSide] = Field(
+        default=None, description="Target anatomical side for this prescription"
+    )
     prescribed_sets: int = Field(default=3, description="Assigned sets per workout")
     prescribed_reps: int = Field(default=10, description="Assigned reps per set")
     frequency_per_week: int = Field(default=5, description="Recommended workout days per week")

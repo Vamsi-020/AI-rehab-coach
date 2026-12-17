@@ -217,11 +217,13 @@
   gap: 12px;
   text-decoration: none;
   cursor: pointer;
+  min-width: 0;
 }
 
 .brand-icon-wrapper {
   width: 40px;
   height: 40px;
+  flex-shrink: 0;
   border-radius: var(--radius-md);
   background: linear-gradient(135deg, var(--primary-600), var(--secondary-600));
   display: flex;
@@ -229,6 +231,10 @@
   justify-content: center;
   color: white;
   box-shadow: 0 2px 6px rgba(2, 132, 199, 0.3);
+}
+
+.brand-text {
+  min-width: 0;
 }
 
 .brand-title {
@@ -283,74 +289,28 @@
   display: flex;
   align-items: center;
   gap: 12px;
+  flex-shrink: 0;
+}
+
+.navbar-auth-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .mobile-menu-btn {
   display: none;
+  align-items: center;
+  justify-content: center;
+  min-width: 40px;
+  min-height: 40px;
   background: transparent;
   border: 1px solid var(--border-subtle);
   padding: 8px;
   border-radius: var(--radius-md);
   cursor: pointer;
   color: var(--text-main);
-}
-
-/* Quick Page Switcher Bar for College Demo */
-.demo-quickbar {
-  background: #0f172a;
-  color: #e2e8f0;
-  padding: 8px 16px;
-  font-size: 0.8rem;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.demo-quickbar-left {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.demo-quickbar-tag {
-  background: #0284c7;
-  color: white;
-  padding: 2px 8px;
-  border-radius: var(--radius-sm);
-  font-weight: 600;
-  font-size: 0.72rem;
-}
-
-.demo-quickbar-buttons {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.demo-quick-btn {
-  background: rgba(255, 255, 255, 0.1);
-  color: #cbd5e1;
-  border: 1px solid rgba(255, 255, 255, 0.15);
-  padding: 3px 8px;
-  border-radius: var(--radius-sm);
-  font-size: 0.75rem;
-  cursor: pointer;
-  transition: all 0.15s ease;
-}
-
-.demo-quick-btn:hover {
-  background: rgba(255, 255, 255, 0.2);
-  color: white;
-}
-
-.demo-quick-btn.active {
-  background: #0284c7;
-  border-color: #38bdf8;
-  color: white;
-  font-weight: 600;
+  flex-shrink: 0;
 }
 
 /* Sidebar */
@@ -634,8 +594,22 @@
   .dashboard-content {
     padding: 20px 16px;
   }
+  .navbar-container {
+    padding: 0 14px;
+    gap: 10px;
+  }
+  .navbar-brand {
+    flex: 1 1 auto;
+    gap: 9px;
+  }
+  .brand-title,
+  .brand-subtitle {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
   .mobile-menu-btn {
-    display: flex;
+    display: inline-flex;
   }
   .navbar-links {
     display: none;
@@ -643,14 +617,87 @@
   .navbar-links.open {
     display: flex;
     flex-direction: column;
+    align-items: stretch;
     position: absolute;
-    top: var(--header-height);
+    top: 100%;
     left: 0;
     right: 0;
+    z-index: 120;
     background: var(--bg-surface);
     border-bottom: 1px solid var(--border-subtle);
-    padding: 16px;
+    padding: 12px 16px;
+    gap: 6px;
     box-shadow: var(--shadow-md);
+  }
+  .navbar-links.open .nav-link {
+    width: 100%;
+    min-height: 44px;
+    justify-content: flex-start;
+  }
+}
+
+@media (max-width: 480px) {
+  .navbar-container {
+    padding: 0 10px;
+    gap: 6px;
+    height: 62px;
+  }
+  .navbar-brand {
+    gap: 7px;
+  }
+  .brand-icon-wrapper {
+    width: 32px;
+    height: 32px;
+  }
+  .brand-icon-wrapper svg {
+    width: 17px;
+    height: 17px;
+  }
+  .brand-title {
+    font-size: 0.88rem;
+  }
+  .brand-subtitle {
+    font-size: 0.6rem;
+    letter-spacing: 0.02em;
+  }
+  .navbar-right {
+    gap: 5px;
+  }
+  .navbar-auth-actions {
+    gap: 4px;
+  }
+  .navbar-signin-btn,
+  .navbar-getstarted-btn {
+    padding: 6px 8px;
+    font-size: 0.76rem;
+    min-height: 36px;
+  }
+  .navbar-getstarted-btn svg {
+    display: none;
+  }
+  .mobile-menu-btn {
+    min-width: 36px;
+    min-height: 36px;
+    padding: 6px;
+  }
+}
+
+@media (max-width: 360px) {
+  .brand-icon-wrapper {
+    width: 30px;
+    height: 30px;
+  }
+  .brand-title {
+    font-size: 0.8rem;
+  }
+  .brand-subtitle {
+    font-size: 0.54rem;
+    letter-spacing: 0.01em;
+  }
+  .navbar-signin-btn,
+  .navbar-getstarted-btn {
+    padding: 5px 7px;
+    font-size: 0.72rem;
   }
 }
 

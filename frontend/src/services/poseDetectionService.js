@@ -12,9 +12,17 @@ let landmarkerInstance = null;
 let isInitializing = false;
 let initializationPromise = null;
 
-const WASM_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/wasm';
-const MODEL_URL =
+const MEDIAPIPE_WASM_VERSION = '1.0.1';
+const DEFAULT_WASM_URL = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MEDIAPIPE_WASM_VERSION}/wasm`;
+const DEFAULT_MODEL_URL =
   'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
+
+export const WASM_URL =
+  (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.VITE_MEDIAPIPE_WASM_URL) ||
+  DEFAULT_WASM_URL;
+export const MODEL_URL =
+  (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.VITE_MEDIAPIPE_MODEL_URL) ||
+  DEFAULT_MODEL_URL;
 
 /**
  * Initialize MediaPipe PoseLandmarker.

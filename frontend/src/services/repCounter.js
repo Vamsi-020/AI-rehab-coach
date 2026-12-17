@@ -48,11 +48,19 @@ export class RepCounter {
    * @param {object} [options.targetThreshold] Custom target angle & tolerance override
    * @param {object} [options.returnThreshold] Custom return angle & tolerance override
    */
-  constructor(exercise = 'knee-flexion', options = {}) {
-    this.definition =
+  constructor(exercise, options = {}) {
+    const resolved =
       typeof exercise === 'string'
         ? getExerciseDefinition(exercise)
-        : exercise || EXERCISE_DEFINITIONS['knee-flexion'];
+        : exercise && typeof exercise === 'object'
+        ? exercise
+        : null;
+
+    if (!resolved) {
+      throw new Error(`Unsupported exercise: "${exercise}"`);
+    }
+
+    this.definition = resolved;
 
     this.options = {
       confidenceThreshold: options.confidenceThreshold ?? this.definition.minConfidence ?? 0.5,
@@ -74,6 +82,7 @@ export class RepCounter {
     this.candidateState = null;
     this.candidateFrames = 0;
     this.repDurations = [];
+    this.consecutiveInvalidFrames = 0;
   }
 
   /**
@@ -82,10 +91,18 @@ export class RepCounter {
    * @param {string|object} exercise
    */
   setExercise(exercise) {
-    this.definition =
+    const resolved =
       typeof exercise === 'string'
         ? getExerciseDefinition(exercise)
-        : exercise || EXERCISE_DEFINITIONS['knee-flexion'];
+        : exercise && typeof exercise === 'object'
+        ? exercise
+        : null;
+
+    if (!resolved) {
+      throw new Error(`Unsupported exercise: "${exercise}"`);
+    }
+
+    this.definition = resolved;
 
     if (!this.options.confidenceThreshold || this.options.confidenceThreshold === 0.5) {
       this.options.confidenceThreshold = this.definition.minConfidence ?? 0.5;
@@ -106,6 +123,7 @@ export class RepCounter {
     this.candidateState = null;
     this.candidateFrames = 0;
     this.repDurations = [];
+    this.consecutiveInvalidFrames = 0;
   }
 
   /**
@@ -135,16 +153,20 @@ export class RepCounter {
     const movementState = analysis.state;
     const feedback = analysis.feedback || '';
 
-    // 2. Reject low-confidence frames
+    // 2. Reject low-confidence frames & reset incomplete partial reps on prolonged tracking dropout
     const minConfidence = this.options.confidenceThreshold;
     if (
       movementState === MOVEMENT_STATES.LOW_CONFIDENCE ||
       movementState === MOVEMENT_STATES.INVALID ||
       confidence < minConfidence
     ) {
-      // Do not transition state or count rep on low confidence
       this.candidateState = null;
       this.candidateFrames = 0;
+      this.consecutiveInvalidFrames += 1;
+      if (this.consecutiveInvalidFrames >= 20 && !this.reachedTarget && this.state === REP_STATES.MOVING) {
+        this.state = REP_STATES.START;
+        this.repStartTime = null;
+      }
 
       return this.formatResult({
         exercise: exerciseName,
@@ -153,9 +175,27 @@ export class RepCounter {
         rep_completed: false,
         confidence,
         feedback:
-          movementState === MOVEMENT_STATES.LOW_CONFIDENCE
+          feedback ||
+          (movementState === MOVEMENT_STATES.LOW_CONFIDENCE
             ? this.definition.feedbackRules?.lowConfidence || 'Ensure full visibility of joints.'
-            : this.definition.feedbackRules?.invalid || 'Cannot detect required landmarks.',
+            : this.definition.feedbackRules?.invalid || 'Cannot detect required landmarks.'),
+        timestamp,
+      });
+    }
+
+    this.consecutiveInvalidFrames = 0;
+
+    // 2b. Hold counter state when camera framing jumps abruptly
+    if (analysis.cameraUnstable) {
+      this.candidateState = null;
+      this.candidateFrames = 0;
+      return this.formatResult({
+        exercise: exerciseName,
+        state: this.state,
+        rep_count: this.repCount,
+        rep_completed: false,
+        confidence,
+        feedback: feedback || 'Camera or framing shifted quickly. Hold steady in view.',
         timestamp,
       });
     }
@@ -291,9 +331,10 @@ export class RepCounter {
             this.reachedTarget = false;
             this.repStartTime = null;
           } else if (toState === REP_STATES.TARGET) {
-            // Reverse back to target
+            // Reverse back to target — mark target reached so valid rep is not missed
             this.state = REP_STATES.TARGET;
             this.previousState = REP_STATES.RETURNING;
+            this.reachedTarget = true;
           }
           break;
 

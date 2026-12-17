@@ -39,6 +39,16 @@ INDEX_DEFINITIONS: Dict[str, List[IndexModel]] = {
             [("patient_id", ASCENDING), ("created_at", DESCENDING)],
             name="idx_sessions_patient_created_at",
         ),
+        IndexModel([("created_at", DESCENDING)], name="idx_sessions_created_at"),
+        IndexModel(
+            [("exercise_slug", ASCENDING), ("created_at", DESCENDING)],
+            name="idx_sessions_exercise_slug_created_at",
+        ),
+        IndexModel(
+            [("patient_id", ASCENDING), ("client_session_id", ASCENDING)],
+            sparse=True,
+            name="idx_sessions_patient_client_session_id",
+        ),
     ],
     Collections.PROGRESS_RECORDS: [
         IndexModel([("patient_id", ASCENDING)], name="idx_progress_patient_id"),
@@ -60,6 +70,69 @@ INDEX_DEFINITIONS: Dict[str, List[IndexModel]] = {
             [("recipient_user_id", ASCENDING), ("type", ASCENDING)],
             name="idx_notifications_recipient_type",
         ),
+        IndexModel(
+            [("recipient_user_id", ASCENDING), ("event_key", ASCENDING)],
+            sparse=True,
+            name="idx_notifications_recipient_event_key",
+        ),
+    ],
+    Collections.NOTIFICATION_PREFERENCES: [
+        IndexModel(
+            [("user_id", ASCENDING)],
+            unique=True,
+            name="idx_notification_prefs_user_id_unique",
+        ),
+    ],
+    Collections.APPOINTMENTS: [
+        IndexModel(
+            [("therapist_user_id", ASCENDING), ("start_at_utc", ASCENDING)],
+            name="idx_appointments_therapist_start",
+        ),
+        IndexModel(
+            [("patient_user_id", ASCENDING), ("start_at_utc", ASCENDING)],
+            name="idx_appointments_patient_start",
+        ),
+        IndexModel(
+            [("appointment_date", ASCENDING), ("status", ASCENDING)],
+            name="idx_appointments_date_status",
+        ),
+        IndexModel(
+            [("status", ASCENDING), ("start_at_utc", ASCENDING)],
+            name="idx_appointments_status_start",
+        ),
+    ],
+    Collections.INVOICES: [
+        IndexModel([("invoice_number", ASCENDING)], unique=True, name="idx_invoices_number_unique"),
+        IndexModel(
+            [("patient_user_id", ASCENDING), ("invoice_date", DESCENDING)],
+            name="idx_invoices_patient_date",
+        ),
+        IndexModel(
+            [("status", ASCENDING), ("due_date", ASCENDING)],
+            name="idx_invoices_status_due",
+        ),
+        IndexModel(
+            [("patient_id", ASCENDING), ("invoice_date", DESCENDING)],
+            name="idx_invoices_patient_profile_date",
+        ),
+    ],
+    Collections.PAYMENTS: [
+        IndexModel([("payment_number", ASCENDING)], unique=True, name="idx_payments_number_unique"),
+        IndexModel(
+            [("invoice_id", ASCENDING), ("created_at", DESCENDING)],
+            name="idx_payments_invoice_created",
+        ),
+        IndexModel(
+            [("patient_user_id", ASCENDING), ("created_at", DESCENDING)],
+            name="idx_payments_patient_created",
+        ),
+        IndexModel(
+            [("invoice_id", ASCENDING), ("idempotency_key", ASCENDING)],
+            name="idx_payments_idempotency",
+        ),
+    ],
+    Collections.CLINIC_SETTINGS: [
+        IndexModel([("settings_key", ASCENDING)], unique=True, name="idx_clinic_settings_key_unique"),
     ],
 }
 

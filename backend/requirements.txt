@@ -6,10 +6,12 @@ python-dotenv>=1.0.0
 motor>=3.7.0
 pymongo>=4.9.0
 dnspython>=2.7.0
+certifi>=2024.0.0
 httpx>=0.27.0
 pytest>=8.0.0
 pytest-anyio>=0.0.0
 # Authentication
+bcrypt>=4.0.0
 passlib[bcrypt]>=1.7.4
 python-jose[cryptography]>=3.3.0
 email-validator>=2.0.0

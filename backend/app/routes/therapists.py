@@ -1,16 +1,23 @@
-"""Physiotherapist / Clinician portal routes (Phase 16).
+"""Physiotherapist / Clinician portal routes (Phase 16 & Step 3).
 
 Provides:
-- GET /api/v1/therapist/dashboard (high-level clinical indicators & patient roster)
+- GET /api/v1/therapist/dashboard (high-level clinical indicators, roster & recent sessions)
 - GET /api/v1/therapist/patients (assigned patient roster)
+- GET /api/v1/therapist/patients/{patient_id}/progress (assigned patient profile, charts, history & notes)
+- POST /api/v1/therapist/patients/{patient_id}/notes (save clinical feedback note for assigned patient)
 """
 
 from typing import List
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Query, Response, status
 
-from backend.app.core.dependencies import require_clinician_user
+from backend.app.core.dependencies import require_clinician_user, require_physiotherapist_user
+from backend.app.schemas.progress import AnalyticsPeriod
 from backend.app.schemas.therapist import (
     ClinicianDashboardResponse,
+    ClinicianPeriodAnalyticsResponse,
+    PatientClinicalNoteRequest,
+    PatientClinicalNoteResponse,
+    PatientDetailProgressResponse,
     PatientRosterItem,
     PatientRosterResponse,
 )
@@ -24,7 +31,7 @@ router = APIRouter(prefix="/therapist", tags=["Therapist Clinician Portal"])
     response_model=ClinicianDashboardResponse,
     status_code=status.HTTP_200_OK,
     summary="Clinician Dashboard Summary",
-    description="Retrieve aggregate clinical KPIs and assigned patient roster. Requires clinician role.",
+    description="Retrieve aggregate clinical KPIs, assigned patient roster, and recent sessions. Requires clinician role.",
 )
 async def get_dashboard(
     current_user: dict = Depends(require_clinician_user),
@@ -48,3 +55,100 @@ async def get_patients(
     therapist_user_id = str(current_user["_id"])
     roster: List[PatientRosterItem] = await assignment_service.get_clinician_patient_roster(therapist_user_id)
     return PatientRosterResponse(patients=roster, total=len(roster))
+
+
+@router.get(
+    "/analytics",
+    response_model=ClinicianPeriodAnalyticsResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Clinician Assigned-Patient Analytics",
+    description="Retrieve period analytics and review highlights across assigned patients only. Physiotherapist role required.",
+)
+async def get_therapist_analytics(
+    period: AnalyticsPeriod = Query(
+        default=AnalyticsPeriod.WEEKLY,
+        description="Reporting period: daily | weekly | monthly",
+    ),
+    current_user: dict = Depends(require_physiotherapist_user),
+) -> ClinicianPeriodAnalyticsResponse:
+    """Return period analytics across assigned patients for the authenticated physiotherapist."""
+    therapist_user_id = str(current_user["_id"])
+    return await assignment_service.get_clinician_analytics(therapist_user_id, period=period.value)
+
+
+@router.get(
+    "/patients/{patient_id}/progress",
+    response_model=PatientDetailProgressResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Assigned Patient Profile & Progress Review",
+    description="Retrieve assigned patient profile, session history, chart trends, prescriptions, and clinician notes.",
+)
+async def get_assigned_patient_progress(
+    patient_id: str,
+    period: AnalyticsPeriod = Query(
+        default=AnalyticsPeriod.ALL,
+        description="Reporting period filter: daily | weekly | monthly | all",
+    ),
+    current_user: dict = Depends(require_physiotherapist_user),
+) -> PatientDetailProgressResponse:
+    """Return full progress review data for an assigned patient (physiotherapist only)."""
+    therapist_user_id = str(current_user["_id"])
+    return await assignment_service.get_patient_progress_review(
+        therapist_user_id,
+        patient_id,
+        period=period.value,
+    )
+
+
+@router.get(
+    "/patients/{patient_id}/report/pdf",
+    summary="Download Assigned Patient PDF Progress Report",
+    responses={
+        200: {"content": {"application/pdf": {}}},
+        403: {"description": "Patient is not assigned to the authenticated physiotherapist"},
+    },
+)
+async def download_assigned_patient_pdf_report(
+    patient_id: str,
+    period: AnalyticsPeriod = Query(
+        default=AnalyticsPeriod.WEEKLY,
+        description="Reporting period: daily | weekly | monthly",
+    ),
+    current_user: dict = Depends(require_physiotherapist_user),
+) -> Response:
+    """Generate downloadable single-patient PDF report for an assigned patient only."""
+    therapist_user_id = str(current_user["_id"])
+    pdf_bytes = await assignment_service.generate_patient_pdf_report_for_clinician(
+        therapist_user_id=therapist_user_id,
+        patient_id=patient_id,
+        period=period.value,
+    )
+    filename = f"patient-{patient_id}-progress-{period.value}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.post(
+    "/patients/{patient_id}/notes",
+    response_model=PatientClinicalNoteResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Save Clinical Feedback Note",
+    description="Update physiotherapist clinical notes on an assigned patient profile and notify the patient.",
+)
+async def save_patient_clinical_note(
+    patient_id: str,
+    payload: PatientClinicalNoteRequest,
+    current_user: dict = Depends(require_physiotherapist_user),
+) -> PatientClinicalNoteResponse:
+    """Persist clinical feedback note for an assigned patient (physiotherapist only)."""
+    therapist_user_id = str(current_user["_id"])
+    therapist_name = current_user.get("full_name") or current_user.get("name") or "Your Physiotherapist"
+    return await assignment_service.add_patient_clinical_note(
+        therapist_user_id=therapist_user_id,
+        therapist_name=therapist_name,
+        patient_id=patient_id,
+        payload=payload,
+    )

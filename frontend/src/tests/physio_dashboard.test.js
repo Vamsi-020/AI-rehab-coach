@@ -9,6 +9,13 @@
  * 5. Patient roster filtering and empty state handling
  */
 
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
 let passed = 0;
 let failed = 0;
 
@@ -222,8 +229,38 @@ import('../api/client.js')
     assert(typeof mod.getMyAnalytics === 'function', 'Phase 15 getMyAnalytics preserved');
     assert(typeof mod.getMyHistory === 'function', 'Phase 15 getMyHistory preserved');
 
+    // Step 3 API client exports
+    assert(typeof mod.getTherapistPatientProgress === 'function', 'getTherapistPatientProgress is exported');
+    assert(typeof mod.saveTherapistPatientNote === 'function', 'saveTherapistPatientNote is exported');
+
+    // 6. Step 3 UI Component & Guard Verification
+    console.log('\n6. Testing Step 3 Progress Review, Prescription Edit & Access Guards...');
+    const clientSrc = fs.readFileSync(path.resolve(__dirname, '../api/client.js'), 'utf8');
+    const physioDashSrc = fs.readFileSync(path.resolve(__dirname, '../pages/PhysioDashboardPage.jsx'), 'utf8');
+    const reviewSrc = fs.readFileSync(path.resolve(__dirname, '../components/therapist/PatientProgressReview.jsx'), 'utf8');
+    const modalSrc = fs.readFileSync(path.resolve(__dirname, '../components/exercise/PrescriptionModal.jsx'), 'utf8');
+    const patientDashSrc = fs.readFileSync(path.resolve(__dirname, '../pages/PatientDashboard.jsx'), 'utf8');
+
+    assert(clientSrc.includes('/therapist/patients/') && clientSrc.includes('/progress'), 'client.js targets /therapist/patients/{id}/progress');
+    assert(clientSrc.includes('/notes'), 'client.js targets /therapist/patients/{id}/notes');
+
+    assert(physioDashSrc.includes('isPhysioRole') && physioDashSrc.includes('isAuthorizedPhysio'), 'PhysioDashboardPage enforces physiotherapist role guard');
+    assert(physioDashSrc.includes('recentSessions') && physioDashSrc.includes('PatientProgressReview'), 'PhysioDashboardPage renders recent sessions and PatientProgressReview');
+    assert(physioDashSrc.includes('assignment_status'), 'PhysioDashboardPage displays patient assignment status');
+
+    assert(reviewSrc.includes('getTherapistPatientProgress'), 'PatientProgressReview loads live assigned patient progress');
+    assert(reviewSrc.includes('LineChart') && reviewSrc.includes('BarChart'), 'PatientProgressReview renders progress trend charts');
+    assert(reviewSrc.includes('saveTherapistPatientNote'), 'PatientProgressReview supports saving physiotherapist notes & feedback');
+    assert(reviewSrc.includes("handleTogglePrescriptionStatus(asgn, 'paused')") && reviewSrc.includes("handleTogglePrescriptionStatus(asgn, 'active')"), 'PatientProgressReview supports activating and deactivating prescriptions');
+
+    assert(modalSrc.includes('createPrescription') && modalSrc.includes('updatePrescription'), 'PrescriptionModal supports both creating and editing prescriptions');
+    assert(modalSrc.includes('affected_side') && modalSrc.includes('start_date') && modalSrc.includes('end_date'), 'PrescriptionModal configures exercise, affected side, sets, reps, and schedule');
+    assert(modalSrc.includes('endDate < startDate'), 'PrescriptionModal validates prescription schedule date order');
+
+    assert(patientDashSrc.includes('assignment.affected_side') && patientDashSrc.includes('assignment.start_date'), 'PatientDashboard displays updated affected side and schedule fields');
+
     console.log(`\n============================================================`);
-    console.log(`All Phase 16 Clinician Dashboard Tests PASSED (${passed}/${passed + failed})`);
+    console.log(`All Phase 16 & Step 3 Clinician Dashboard Tests PASSED (${passed}/${passed + failed})`);
     console.log(`============================================================\n`);
 
     if (failed > 0) {

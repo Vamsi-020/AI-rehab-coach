@@ -10,6 +10,10 @@ from backend.app.routes import therapists
 from backend.app.routes import assignments
 from backend.app.routes import notifications
 from backend.app.routes import admin
+from backend.app.routes import appointments
+from backend.app.routes import billing
+from backend.app.routes import clinic
+from backend.app.routes import reports
 
 api_v1_router = APIRouter()
 
@@ -23,4 +27,8 @@ api_v1_router.include_router(therapists.router)
 api_v1_router.include_router(assignments.router)
 api_v1_router.include_router(notifications.router)
 api_v1_router.include_router(admin.router)
+api_v1_router.include_router(appointments.router)
+api_v1_router.include_router(billing.router)
+api_v1_router.include_router(clinic.router)
+api_v1_router.include_router(reports.router)
 

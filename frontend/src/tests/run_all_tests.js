@@ -25,6 +25,20 @@ const suites = [
   'patient_routine_notifications.test.js',
   'role_handling.test.js',
   'admin_dashboard.test.js',
+  'phase7_patient_workflows.test.js',
+  'phase10_ai_accuracy.test.js',
+  'phase11_analytics.test.js',
+  'phase12_voice_guidance.test.js',
+  'phase13_security.test.js',
+  'phase14_deployment.test.js',
+  'opening_animation.test.js',
+  'phase20_appointments.test.js',
+  'phase21_billing.test.js',
+  'phase22_clinic_settings.test.js',
+  'phase23_reports.test.js',
+  'phase24_notifications.test.js',
+  'phase25_patient_app.test.js',
+  'phase26_audit.test.js',
 ];
 
 

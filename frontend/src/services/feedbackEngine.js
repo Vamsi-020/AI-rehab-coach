@@ -193,7 +193,7 @@ export class RealTimeFeedbackEngine {
 
     if (analysis?.state === MOVEMENT_STATES.INVALID) {
       return this.formatFeedback(
-        'Please adjust your position. Joint points cannot be resolved safely.',
+        analysis?.feedback || 'Please adjust your position. Joint points cannot be resolved safely.',
         FEEDBACK_TYPES.SAFETY,
         SEVERITY_LEVELS.CRITICAL,
         PRIORITY_LEVELS.SAFETY,
@@ -202,11 +202,11 @@ export class RealTimeFeedbackEngine {
       );
     }
 
-    // --- PRIORITY 2: POSITION / MISSING OR LOW-CONFIDENCE LANDMARKS (WARNING) ---
+    // --- PRIORITY 2: POSITION / MISSING, UNSTABLE, OR LOW-CONFIDENCE LANDMARKS (WARNING) ---
     if (!pose || !pose.landmarks || pose.landmarks.length === 0) {
       this.steadyFramesCount = 0;
       return this.formatFeedback(
-        'Make sure your whole body is visible in camera view.',
+        'Make sure your whole body is visible in camera view and well-lit.',
         FEEDBACK_TYPES.POSITION,
         SEVERITY_LEVELS.WARNING,
         PRIORITY_LEVELS.POSITION,
@@ -214,10 +214,22 @@ export class RealTimeFeedbackEngine {
       );
     }
 
+    if (analysis?.cameraUnstable) {
+      this.steadyFramesCount = 0;
+      return this.formatFeedback(
+        analysis.feedback || 'Camera or body shifted quickly. Hold steady in frame.',
+        FEEDBACK_TYPES.POSITION,
+        SEVERITY_LEVELS.WARNING,
+        PRIORITY_LEVELS.POSITION,
+        timestamp,
+        repNumber
+      );
+    }
+
     if (analysis?.state === MOVEMENT_STATES.LOW_CONFIDENCE || (analysis?.confidence && analysis.confidence < 0.5)) {
       this.steadyFramesCount = 0;
       return this.formatFeedback(
-        'Make sure your whole body is visible and well-lit.',
+        analysis?.feedback || 'Make sure your whole body is visible and well-lit.',
         FEEDBACK_TYPES.POSITION,
         SEVERITY_LEVELS.WARNING,
         PRIORITY_LEVELS.POSITION,

@@ -19,16 +19,29 @@ from backend.app.core.dependencies import require_admin_user
 from backend.app.models.user import UserRole
 from backend.app.schemas.admin import (
     AdminActivityResponse,
+    AdminAnalyticsResponse,
     AdminAssignPatientRequest,
     AdminOverviewResponse,
     AdminPatientItem,
     AdminPatientListResponse,
+    AdminPatientUpdateRequest,
+    AdminSessionListResponse,
+    AdminTherapistItem,
     AdminTherapistListResponse,
+    AdminTherapistUpdateRequest,
     AdminUserListResponse,
     AdminUserUpdateRequest,
 )
 from backend.app.schemas.auth import UserResponse
-from backend.app.services import admin_service
+from backend.app.schemas.exercise import (
+    AdminExerciseCreateRequest,
+    AdminExerciseListResponse,
+    AdminExerciseStatusRequest,
+    AdminExerciseUpdateRequest,
+    ExerciseResponse,
+)
+from backend.app.schemas.progress import AnalyticsPeriod
+from backend.app.services import admin_service, exercise_service
 
 router = APIRouter(prefix="/admin", tags=["Administrator Portal"])
 
@@ -44,6 +57,23 @@ async def get_admin_overview(
 ) -> AdminOverviewResponse:
     """Return clinic-wide user, patient, physiotherapist, session counts, and recent activity."""
     return await admin_service.get_clinic_overview()
+
+
+@router.get(
+    "/analytics",
+    response_model=AdminAnalyticsResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Clinic-Wide Rehabilitation Analytics",
+)
+async def get_admin_analytics(
+    period: AnalyticsPeriod = Query(
+        default=AnalyticsPeriod.WEEKLY,
+        description="Reporting period: daily | weekly | monthly",
+    ),
+    current_admin: dict = Depends(require_admin_user),
+) -> AdminAnalyticsResponse:
+    """Return clinic-level completed/incomplete sessions, therapist activity, and exercise usage (admin only)."""
+    return await admin_service.get_clinic_analytics(period=period.value)
 
 
 @router.get(
@@ -147,3 +177,116 @@ async def assign_patient(
         patient_id=patient_id,
         payload=payload,
     )
+
+
+@router.patch(
+    "/patients/{patient_id}",
+    response_model=AdminPatientItem,
+    status_code=status.HTTP_200_OK,
+    summary="Update Patient Account & Clinical Profile",
+)
+async def patch_admin_patient(
+    patient_id: str,
+    payload: AdminPatientUpdateRequest,
+    current_admin: dict = Depends(require_admin_user),
+) -> AdminPatientItem:
+    """Update permitted patient details and clinical profile fields (admin only)."""
+    return await admin_service.update_patient_account(patient_id=patient_id, payload=payload)
+
+
+@router.patch(
+    "/therapists/{therapist_id}",
+    response_model=AdminTherapistItem,
+    status_code=status.HTTP_200_OK,
+    summary="Update Physiotherapist Account & Clinical Profile",
+)
+async def patch_admin_therapist(
+    therapist_id: str,
+    payload: AdminTherapistUpdateRequest,
+    current_admin: dict = Depends(require_admin_user),
+) -> AdminTherapistItem:
+    """Update permitted clinician details and availability (admin only)."""
+    return await admin_service.update_therapist_account(
+        therapist_id=therapist_id,
+        payload=payload,
+        acting_admin_id=str(current_admin["_id"]),
+    )
+
+
+@router.get(
+    "/sessions",
+    response_model=AdminSessionListResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Monitor Clinic Rehabilitation Sessions",
+)
+async def get_admin_sessions(
+    patient_id: Optional[str] = Query(default=None, description="Optional patient ID filter"),
+    exercise_slug: Optional[str] = Query(default=None, description="Optional exercise slug filter"),
+    status_filter: Optional[str] = Query(default=None, description="Filter by completed | incomplete"),
+    limit: int = Query(default=50, ge=1, le=200, description="Maximum sessions returned"),
+    current_admin: dict = Depends(require_admin_user),
+) -> AdminSessionListResponse:
+    """Return clinic-wide stored rehabilitation sessions for administrative oversight."""
+    return await admin_service.list_clinic_sessions(
+        patient_id=patient_id,
+        exercise_slug=exercise_slug,
+        status_filter=status_filter,
+        limit=limit,
+    )
+
+
+@router.get(
+    "/exercises",
+    response_model=AdminExerciseListResponse,
+    status_code=status.HTTP_200_OK,
+    summary="List All Catalog Exercises (Active & Inactive)",
+)
+async def get_admin_exercises(
+    current_admin: dict = Depends(require_admin_user),
+) -> AdminExerciseListResponse:
+    """Return every catalogued exercise including inactive items for Admin management."""
+    return await exercise_service.list_all_exercises_admin()
+
+
+@router.post(
+    "/exercises",
+    response_model=ExerciseResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Add New Exercise to Catalog",
+)
+async def create_admin_exercise(
+    payload: AdminExerciseCreateRequest,
+    current_admin: dict = Depends(require_admin_user),
+) -> ExerciseResponse:
+    """Create a new exercise with unique slug validation and honest AI readiness status."""
+    return await exercise_service.create_exercise_admin(payload)
+
+
+@router.patch(
+    "/exercises/{exercise_id}",
+    response_model=ExerciseResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Edit Exercise Catalog Details",
+)
+async def patch_admin_exercise(
+    exercise_id: str,
+    payload: AdminExerciseUpdateRequest,
+    current_admin: dict = Depends(require_admin_user),
+) -> ExerciseResponse:
+    """Update permitted catalog metadata without modifying slugs or historical clinical records."""
+    return await exercise_service.update_exercise_admin(exercise_id=exercise_id, payload=payload)
+
+
+@router.patch(
+    "/exercises/{exercise_id}/status",
+    response_model=ExerciseResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Activate or Deactivate Catalog Exercise",
+)
+async def patch_admin_exercise_status(
+    exercise_id: str,
+    payload: AdminExerciseStatusRequest,
+    current_admin: dict = Depends(require_admin_user),
+) -> ExerciseResponse:
+    """Explicitly activate or deactivate an exercise while preserving historical prescriptions & sessions."""
+    return await exercise_service.update_exercise_status_admin(exercise_id=exercise_id, payload=payload)

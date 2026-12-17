@@ -78,7 +78,14 @@ def create_access_token(
 def decode_access_token(token: str) -> Dict[str, Any]:
     """Decode and validate a JWT access token.
 
+    Enforces signature verification plus presence of ``exp`` and ``sub`` claims.
+
     Raises:
-        jose.JWTError: If the token is invalid, expired, or has a bad signature.
+        jose.JWTError: If the token is invalid, expired, missing required claims, or has a bad signature.
     """
-    return jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=[ALGORITHM])
+    return jwt.decode(
+        token,
+        settings.JWT_SECRET_KEY,
+        algorithms=[ALGORITHM],
+        options={"require_exp": True, "require_sub": True},
+    )

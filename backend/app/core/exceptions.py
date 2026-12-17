@@ -6,6 +6,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from backend.app.core.logging import logger
+from backend.app.database.connection import sanitize_connection_error
 
 
 class AppException(Exception):
@@ -72,8 +73,12 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+        safe_fields = [
+            {"loc": err.get("loc"), "type": err.get("type"), "msg": err.get("msg")}
+            for err in exc.errors()
+        ]
         logger.warning(
-            f"Validation error on {request.method} {request.url.path}: {exc.errors()}"
+            f"Validation error on {request.method} {request.url.path}: {safe_fields}"
         )
         return JSONResponse(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -81,15 +86,14 @@ def register_exception_handlers(app: FastAPI) -> None:
                 "status": "error",
                 "message": "Request validation failed",
                 "status_code": status.HTTP_422_UNPROCESSABLE_ENTITY,
-                "details": exc.errors(),
+                "details": safe_fields,
             },
         )
 
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
         logger.error(
-            f"Unhandled server exception on {request.method} {request.url.path}: {str(exc)}",
-            exc_info=True,
+            f"Unhandled server exception on {request.method} {request.url.path}: {sanitize_connection_error(exc)}"
         )
         return JSONResponse(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

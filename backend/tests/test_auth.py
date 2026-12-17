@@ -392,6 +392,42 @@ class TestLoginEndpoint:
 
         assert resp.status_code == 403
 
+    def test_admin_login_returns_admin_role_and_token(self):
+        """Admin credentials authenticate via /auth/login and return role='admin' in JWT and user payload."""
+        from backend.app.core.security import decode_access_token
+
+        admin_doc = _make_db_user_doc(email="clinic.admin@rehab.com")
+        admin_doc["role"] = "admin"
+        mock_col = MagicMock()
+        mock_col.find_one = AsyncMock(return_value=admin_doc)
+
+        with patch(
+            "backend.app.services.auth_service._require_collection",
+            return_value=mock_col,
+        ):
+            resp = client.post(
+                _LOGIN_URL,
+                json={"email": "clinic.admin@rehab.com", "password": _SAMPLE_USER["password"]},
+            )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["user"]["role"] == "admin"
+        assert data["user"]["email"] == "clinic.admin@rehab.com"
+        claims = decode_access_token(data["access_token"])
+        assert claims["role"] == "admin"
+        assert "hashed_password" not in str(data)
+
+        # Verify /auth/me also resolves the admin role using the issued JWT
+        with patch(
+            "backend.app.core.dependencies.db_manager.get_collection",
+            return_value=mock_col,
+        ):
+            me_resp = client.get(_ME_URL, headers={"Authorization": f"Bearer {data['access_token']}"})
+
+        assert me_resp.status_code == 200
+        assert me_resp.json()["role"] == "admin"
+
 
 # ---------------------------------------------------------------------------
 # Protected /me endpoint tests

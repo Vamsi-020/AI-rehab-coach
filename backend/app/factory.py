@@ -7,7 +7,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from backend.app.core.config import settings
 from backend.app.core.exceptions import register_exception_handlers
 from backend.app.core.logging import logger
-from backend.app.core.middleware import RateLimiterMiddleware, SecurityHeadersMiddleware
+from backend.app.core.middleware import (
+    RateLimiterMiddleware,
+    SecurityHeadersMiddleware,
+    UnhandledExceptionMiddleware,
+)
 from backend.app.database.connection import db_manager
 from backend.app.routes.api_v1 import api_v1_router
 
@@ -49,18 +53,29 @@ def create_application() -> FastAPI:
         lifespan=lifespan,
     )
 
+    # Register inner 500 handler inside SecurityHeaders/CORS so error responses keep CORS headers
+    app.add_middleware(UnhandledExceptionMiddleware)
+
     # Register Security Middlewares (OWASP response headers + in-memory rate limiting)
     app.add_middleware(SecurityHeadersMiddleware)
-    app.add_middleware(RateLimiterMiddleware)
+    app.add_middleware(RateLimiterMiddleware, bypass_in_tests=True)
 
-    # Configure hardened CORS Middleware
-    if settings.BACKEND_CORS_ORIGINS:
+    # Configure hardened CORS Middleware (registered last so it wraps all responses as outermost layer)
+    explicit_origins = [
+        str(origin).strip().rstrip("/")
+        for origin in (settings.BACKEND_CORS_ORIGINS or [])
+        if str(origin).strip() and str(origin).strip() != "*"
+    ]
+    is_dev_env = settings.ENVIRONMENT.strip().lower() == "development"
+    dev_loopback_regex = r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$" if is_dev_env else None
+    if explicit_origins or dev_loopback_regex:
         app.add_middleware(
             CORSMiddleware,
-            allow_origins=[str(origin) for origin in settings.BACKEND_CORS_ORIGINS],
+            allow_origins=explicit_origins,
+            allow_origin_regex=dev_loopback_regex,
             allow_credentials=True,
             allow_methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
-            allow_headers=["*"],
+            allow_headers=["Authorization", "Content-Type", "Accept", "Origin", "X-Requested-With"],
             expose_headers=["Content-Length", "X-Request-ID"],
         )
 

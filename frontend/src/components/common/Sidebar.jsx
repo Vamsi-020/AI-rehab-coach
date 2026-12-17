@@ -2,6 +2,9 @@ import React from 'react';
 import {
   ActivityIcon,
   BarChartIcon,
+  BellIcon,
+  CalendarIcon,
+  CreditCardIcon,
   DumbbellIcon,
   PlayIcon,
   ShieldCheckIcon,
@@ -20,13 +23,21 @@ const Sidebar = ({ activePage, onNavigate }) => {
 
   const adminLinks = [
     { id: 'admin-dashboard', label: 'Admin Dashboard', icon: ShieldCheckIcon },
-    { id: 'exercises', label: 'Exercise Catalog', icon: DumbbellIcon },
+    { id: 'admin-appointments', label: 'Appointments', icon: CalendarIcon },
+    { id: 'admin-billing', label: 'Billing & Payments', icon: CreditCardIcon },
+    { id: 'admin-reports', label: 'Reports & Exports', icon: BarChartIcon },
+    { id: 'admin-exercises', label: 'Exercise Management', icon: DumbbellIcon },
+    { id: 'admin-clinic-settings', label: 'Clinic Profile', icon: ActivityIcon },
+    { id: 'notifications', label: 'Notifications', icon: BellIcon },
   ];
 
   const physioLinks = [
     { id: 'physio-dashboard', label: 'Patient Roster', icon: StethoscopeIcon },
+    { id: 'physio-appointments', label: 'Appointments', icon: CalendarIcon },
+    { id: 'physio-reports', label: 'Caseload Reports', icon: BarChartIcon },
     { id: 'exercises', label: 'Exercise Catalog', icon: DumbbellIcon },
     { id: 'progress', label: 'Clinical Analytics', icon: BarChartIcon },
+    { id: 'notifications', label: 'Notifications', icon: BellIcon },
   ];
 
   const patientLinks = [
@@ -34,14 +45,13 @@ const Sidebar = ({ activePage, onNavigate }) => {
     { id: 'exercises', label: 'Exercise Library', icon: DumbbellIcon },
     { id: 'session', label: 'Live AI Session', icon: PlayIcon },
     { id: 'progress', label: 'Recovery Progress', icon: BarChartIcon },
-  ];
-
-  const publicLinks = [
-    { id: 'exercises', label: 'Exercise Catalog', icon: DumbbellIcon },
+    { id: 'patient-appointments', label: 'Appointments', icon: CalendarIcon },
+    { id: 'patient-billing', label: 'My Billing', icon: CreditCardIcon },
+    { id: 'notifications', label: 'Notifications', icon: BellIcon },
   ];
 
   const userRole = isAuthenticated ? user?.role : null;
-  let links = publicLinks;
+  let links = [];
   if (isAdminRole(userRole)) {
     links = adminLinks;
   } else if (isPhysioRole(userRole)) {
@@ -55,7 +65,7 @@ const Sidebar = ({ activePage, onNavigate }) => {
     : (isAdminRole(userRole) ? 'AD' : isPhysioRole(userRole) ? 'PT' : isPatientRole(userRole) ? 'PA' : 'G');
 
   const displayName = user?.full_name || 'Guest Visitor';
-  const displayRole = userRole ? getRoleDisplayLabel(userRole) : 'Public Catalog';
+  const displayRole = userRole ? getRoleDisplayLabel(userRole) : 'Sign In Required';
 
   return (
     <aside className="sidebar">

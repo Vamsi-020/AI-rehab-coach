@@ -10,6 +10,7 @@ const ExerciseCard = ({
   targetSets = '3 Sets',
   targetJoint = 'Knee Extension',
   description,
+  aiConfigured = true,
   onStart,
 }) => {
   const getDifficultyBadge = (diff) => {
@@ -61,17 +62,26 @@ const ExerciseCard = ({
           </div>
         </div>
 
-        <div style={{ marginTop: 'auto', paddingTop: 14 }}>
-          <Button
-            variant="primary"
-            size="sm"
-            fullWidth
-            icon={PlayIcon}
-            onClick={onStart}
-          >
-            Start AI Guidance
-          </Button>
-        </div>
+        {!aiConfigured && (
+          <div style={{ marginTop: 10 }}>
+            <span className="badge badge-warning">Requires AI Configuration</span>
+          </div>
+        )}
+
+        {onStart && (
+          <div style={{ marginTop: 'auto', paddingTop: 14 }}>
+            <Button
+              variant="primary"
+              size="sm"
+              fullWidth
+              icon={PlayIcon}
+              disabled={!aiConfigured}
+              onClick={onStart}
+            >
+              {aiConfigured ? 'Start AI Guidance' : 'AI Setup Pending'}
+            </Button>
+          </div>
+        )}
       </div>
     </div>
   );

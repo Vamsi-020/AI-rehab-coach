@@ -19,7 +19,6 @@
 
 import {
   MOVEMENT_STATES,
-  EXERCISE_DEFINITIONS,
   getExerciseDefinition,
 } from './exerciseDefinitions.js';
 
@@ -47,11 +46,19 @@ export class MovementQualityAnalyzer {
    * @param {number} [options.tooFastThresholdSec=1.2]
    * @param {number} [options.tooSlowThresholdSec=6.5]
    */
-  constructor(exercise = 'knee-flexion', options = {}) {
-    this.definition =
+  constructor(exercise, options = {}) {
+    const resolved =
       typeof exercise === 'string'
         ? getExerciseDefinition(exercise)
-        : exercise || EXERCISE_DEFINITIONS['knee-flexion'];
+        : exercise && typeof exercise === 'object'
+        ? exercise
+        : null;
+
+    if (!resolved) {
+      throw new Error(`Unsupported exercise: "${exercise}"`);
+    }
+
+    this.definition = resolved;
 
     this.options = {
       minConfidence: options.minConfidence ?? this.definition.minConfidence ?? 0.5,
@@ -74,10 +81,18 @@ export class MovementQualityAnalyzer {
    * @param {string|object} exercise
    */
   setExercise(exercise) {
-    this.definition =
+    const resolved =
       typeof exercise === 'string'
         ? getExerciseDefinition(exercise)
-        : exercise || EXERCISE_DEFINITIONS['knee-flexion'];
+        : exercise && typeof exercise === 'object'
+        ? exercise
+        : null;
+
+    if (!resolved) {
+      throw new Error(`Unsupported exercise: "${exercise}"`);
+    }
+
+    this.definition = resolved;
     this.reset();
   }
 
@@ -213,12 +228,25 @@ export class MovementQualityAnalyzer {
         lowConfidenceFrames++;
       }
 
-      // Bilateral symmetry check for squat or bilateral exercises
-      if (def.id === 'squat' && f.angles) {
+      // Bilateral symmetry check for bilateral lower-body exercises
+      if (
+        (def.id === 'squat' || def.defaultSide === 'both' || def.postureRules?.maxBilateralKneeDiff) &&
+        f.angles
+      ) {
         const leftKnee = f.angles.leftKnee?.angle;
         const rightKnee = f.angles.rightKnee?.angle;
+        const maxDiff = def.postureRules?.maxBilateralKneeDiff ?? 20;
         if (typeof leftKnee === 'number' && typeof rightKnee === 'number') {
-          if (Math.abs(leftKnee - rightKnee) > 20) {
+          if (Math.abs(leftKnee - rightKnee) > maxDiff) {
+            symmetryViolations++;
+          }
+        }
+      }
+      if (def.postureRules?.maxBilateralHipDiff && f.angles) {
+        const leftHip = f.angles.leftHip?.angle;
+        const rightHip = f.angles.rightHip?.angle;
+        if (typeof leftHip === 'number' && typeof rightHip === 'number') {
+          if (Math.abs(leftHip - rightHip) > def.postureRules.maxBilateralHipDiff) {
             symmetryViolations++;
           }
         }
@@ -338,9 +366,11 @@ export class MovementQualityAnalyzer {
       score = Math.round(75 + ratio * 20);
       feedback = 'Slow down slightly';
     } else if (durationSec <= idealSpeedMaxSec) {
-      // Ideal therapeutic pace
-      score = 95 + Math.round(Math.random() * 5); // 95-100
-      score = Math.min(100, score);
+      // Deterministic ideal therapeutic pace scoring (100 at midpoint, 95-100 across ideal window)
+      const midpoint = (idealSpeedMinSec + idealSpeedMaxSec) / 2;
+      const halfSpan = Math.max(0.1, (idealSpeedMaxSec - idealSpeedMinSec) / 2);
+      const normalizedOffset = Math.min(1, Math.abs(durationSec - midpoint) / halfSpan);
+      score = Math.round(100 - normalizedOffset * 5);
       feedback = 'Good movement tempo';
     } else if (durationSec <= tooSlowThresholdSec) {
       // Slightly slow

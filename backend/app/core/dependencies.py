@@ -4,6 +4,7 @@ Import ``get_current_active_user`` and use it as a FastAPI dependency on any
 protected route.
 """
 
+from datetime import timezone
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from jose import JWTError
@@ -15,6 +16,11 @@ from backend.app.models.user import UserRole
 
 # Tells FastAPI where clients obtain tokens (used by OpenAPI docs).
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
+
+PHYSIO_ROLES = {
+    UserRole.THERAPIST.value,
+    UserRole.PHYSIOTHERAPIST.value,
+}
 
 CLINICIAN_ROLES = {
     UserRole.THERAPIST.value,
@@ -61,6 +67,24 @@ async def get_current_user(token: str = Depends(oauth2_scheme)) -> dict:
     if user_doc is None:
         raise credentials_exception
 
+    # Reject tokens issued prior to an explicit password change timestamp
+    pwd_changed_at = user_doc.get("password_changed_at")
+    token_iat = payload.get("iat")
+    if pwd_changed_at is not None and token_iat is not None:
+        try:
+            aware_changed = (
+                pwd_changed_at.replace(tzinfo=timezone.utc)
+                if getattr(pwd_changed_at, "tzinfo", None) is None
+                else pwd_changed_at
+            )
+            changed_ts = int(aware_changed.timestamp())
+            if int(token_iat) < changed_ts:
+                raise credentials_exception
+        except HTTPException:
+            raise
+        except (TypeError, ValueError, AttributeError):
+            pass
+
     return user_doc
 
 
@@ -96,6 +120,22 @@ async def require_clinician_user(
     return current_user
 
 
+async def require_physiotherapist_user(
+    current_user: dict = Depends(get_current_active_user),
+) -> dict:
+    """Ensure the authenticated user is strictly a physiotherapist or therapist.
+
+    Raises HTTP 403 for patients, admins, or other non-physiotherapist roles.
+    """
+    role = str(current_user.get("role", "")).strip().lower()
+    if role not in PHYSIO_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access forbidden: Physiotherapist role required",
+        )
+    return current_user
+
+
 async def require_admin_user(
     current_user: dict = Depends(get_current_active_user),
 ) -> dict:
@@ -108,6 +148,22 @@ async def require_admin_user(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access forbidden: Administrator role required",
+        )
+    return current_user
+
+
+async def require_patient_user(
+    current_user: dict = Depends(get_current_active_user),
+) -> dict:
+    """Ensure the authenticated user has the patient role.
+
+    Raises HTTP 403 if an admin, physiotherapist, or other non-patient role accesses a patient-only route.
+    """
+    role = str(current_user.get("role", "")).strip().lower()
+    if role != UserRole.PATIENT.value:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access forbidden: Patient account required",
         )
     return current_user
 

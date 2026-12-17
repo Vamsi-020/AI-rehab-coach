@@ -19,9 +19,10 @@ app = create_application()
 
 if __name__ == "__main__":
     uvicorn.run(
-        "main:app",
+        "backend.main:app" if settings.DEBUG else app,
         host=settings.HOST,
         port=settings.PORT,
         reload=settings.DEBUG,
+        proxy_headers=settings.TRUST_PROXY_HEADERS,
         log_level=settings.LOG_LEVEL.lower(),
     )

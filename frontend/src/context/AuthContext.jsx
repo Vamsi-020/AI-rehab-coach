@@ -14,6 +14,7 @@
 
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import * as api from '../api/client';
+import { isValidRole, normalizeRole } from '../utils/roles';
 
 // ---------------------------------------------------------------------------
 // Context + hook
@@ -51,6 +52,11 @@ export function AuthProvider({ children }) {
     }
   });
 
+  const [verifiedToken, setVerifiedToken] = useState(null);
+  const [failedToken, setFailedToken] = useState(null);
+  const authVerified = Boolean(token && verifiedToken === token);
+  const verifyingAuth = Boolean(token && verifiedToken !== token && failedToken !== token);
+
   // Keep localStorage in sync whenever token / user changes
   useEffect(() => {
     if (token) {
@@ -68,42 +74,138 @@ export function AuthProvider({ children }) {
     }
   }, [user]);
 
+  /**
+   * Validate an existing persisted session against /auth/me on startup / token changes
+   * so client-side localStorage edits cannot spoof an unauthorized role and expired
+   * tokens are cleared promptly.
+   */
+  useEffect(() => {
+    if (!token || verifiedToken === token || failedToken === token) {
+      return undefined;
+    }
+
+    let cancelled = false;
+
+    api
+      .getMe()
+      .then((verifiedUser) => {
+        if (cancelled) return;
+        const verifiedRole = normalizeRole(verifiedUser?.role);
+        if (!isValidRole(verifiedRole)) {
+          setVerifiedToken(null);
+          setFailedToken(token);
+          setToken(null);
+          setUser(null);
+          return;
+        }
+        setFailedToken(null);
+        setUser({ ...verifiedUser, role: verifiedRole });
+        setVerifiedToken(token);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setVerifiedToken(null);
+        setFailedToken(token);
+        if (err?.status === 401 || err?.status === 403) {
+          setToken(null);
+          setUser(null);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [token, verifiedToken, failedToken]);
+
+  // Clear local auth session if any authenticated API call rejects with HTTP 401
+  useEffect(() => {
+    const handleUnauthorized = () => {
+      setVerifiedToken(null);
+      setFailedToken(null);
+      setToken(null);
+      setUser(null);
+      try {
+        window.sessionStorage?.removeItem('rehab_active_exercise');
+      } catch {
+        // ignore storage errors
+      }
+    };
+    window.addEventListener('auth:unauthorized', handleUnauthorized);
+    return () => window.removeEventListener('auth:unauthorized', handleUnauthorized);
+  }, []);
+
   // ---------------------------------------------------------------------------
   // Actions
   // ---------------------------------------------------------------------------
 
   /**
    * Log in with email + password.
-   * On success, stores the token and user in state + localStorage.
-   * Throws on failure so calling components can show error messages.
+   * Authenticates via /auth/login, verifies the active session via /auth/me,
+   * and validates the authoritative role returned by MongoDB before persisting.
    */
   const login = useCallback(async (email, password) => {
     const data = await api.login(email, password);
+    if (!data?.access_token) {
+      throw new Error('Authentication response did not include an access token.');
+    }
+
+    localStorage.setItem(TOKEN_KEY, data.access_token);
+
+    let sessionUser = data.user;
+    try {
+      const verifiedUser = await api.getMe();
+      if (verifiedUser) {
+        sessionUser = verifiedUser;
+      }
+    } catch (err) {
+      if (err?.status === 401 || err?.status === 403) {
+        localStorage.removeItem(TOKEN_KEY);
+        localStorage.removeItem(USER_KEY);
+        throw err;
+      }
+    }
+
+    const actualRole = normalizeRole(sessionUser?.role);
+    if (!isValidRole(actualRole)) {
+      localStorage.removeItem(TOKEN_KEY);
+      localStorage.removeItem(USER_KEY);
+      throw new Error('Authenticated session does not contain a valid user role.');
+    }
+
+    const normalizedUser = { ...sessionUser, role: actualRole };
+    localStorage.setItem(USER_KEY, JSON.stringify(normalizedUser));
+    setFailedToken(null);
+    setVerifiedToken(data.access_token);
     setToken(data.access_token);
-    setUser(data.user);
-    return data.user;
+    setUser(normalizedUser);
+    return normalizedUser;
   }, []);
 
   /**
-   * Register a new account, then automatically log in.
-   * Returns the created user object.
+   * Register a new patient account, then automatically log in with server role verification.
+   * Returns the verified user object.
    */
-  const register = useCallback(async (full_name, email, password, role = 'patient') => {
-    // Register the account
-    await api.register(full_name, email, password, role);
-    // Immediately log in to get a token
-    const data = await api.login(email, password);
-    setToken(data.access_token);
-    setUser(data.user);
-    return data.user;
-  }, []);
+  const register = useCallback(
+    async (full_name, email, password) => {
+      await api.register(full_name, email, password, 'patient');
+      return await login(email, password);
+    },
+    [login]
+  );
 
   /**
-   * Log out — clears all stored auth state.
+   * Log out — clears all stored auth and active session selection state.
    */
   const logout = useCallback(() => {
+    setVerifiedToken(null);
+    setFailedToken(null);
     setToken(null);
     setUser(null);
+    try {
+      window.sessionStorage?.removeItem('rehab_active_exercise');
+    } catch {
+      // ignore storage errors
+    }
   }, []);
 
   // ---------------------------------------------------------------------------
@@ -113,7 +215,8 @@ export function AuthProvider({ children }) {
   const value = {
     user,
     token,
-    isAuthenticated: Boolean(token),
+    isAuthenticated: Boolean(token && authVerified && isValidRole(user?.role)),
+    verifyingAuth,
     login,
     register,
     logout,

@@ -12,7 +12,11 @@ Provides:
 from typing import List
 from fastapi import APIRouter, Depends, status
 
-from backend.app.core.dependencies import get_current_active_user, require_clinician_user
+from backend.app.core.dependencies import (
+    get_current_active_user,
+    require_clinician_user,
+    require_patient_user,
+)
 from backend.app.schemas.assignment import (
     AssignmentCreateRequest,
     AssignmentListResponse,
@@ -40,7 +44,7 @@ router = APIRouter(prefix="/assignments", tags=["Exercise Prescriptions"])
     ),
 )
 async def get_my_routine_endpoint(
-    current_user: dict = Depends(get_current_active_user),
+    current_user: dict = Depends(require_patient_user),
 ) -> AssignmentListResponse:
     """Return active prescriptions for the authenticated patient."""
     patient_user_id = str(current_user["_id"])

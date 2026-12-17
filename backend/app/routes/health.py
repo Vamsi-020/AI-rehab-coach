@@ -8,6 +8,17 @@ from backend.app.schemas.health import DatabaseHealth, HealthResponse
 router = APIRouter(tags=["Health"])
 
 
+def _sanitize_health_details(db_health_info: dict) -> str:
+    """Redact internal host/exception diagnostics from unauthenticated production health checks."""
+    if settings.ENVIRONMENT.strip().lower() == "production":
+        return (
+            "MongoDB cluster connected"
+            if db_health_info.get("status") == "connected"
+            else "Database connectivity check failed"
+        )
+    return db_health_info.get("details", "")
+
+
 @router.get(
     "/health",
     response_model=HealthResponse,
@@ -20,7 +31,7 @@ async def get_health_status() -> HealthResponse:
     db_health = DatabaseHealth(
         status=db_health_info["status"],
         database=db_health_info["database"],
-        details=db_health_info["details"],
+        details=_sanitize_health_details(db_health_info),
     )
 
     return HealthResponse(
@@ -44,5 +55,5 @@ async def get_db_health_status() -> DatabaseHealth:
     return DatabaseHealth(
         status=db_health_info["status"],
         database=db_health_info["database"],
-        details=db_health_info["details"],
+        details=_sanitize_health_details(db_health_info),
     )

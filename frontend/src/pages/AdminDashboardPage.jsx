@@ -16,18 +16,36 @@ import NavigationTabs from '../components/common/NavigationTabs';
 import PageHeader from '../components/common/PageHeader';
 import ProgressCard from '../components/progress/ProgressCard';
 import Sidebar from '../components/common/Sidebar';
+import {
+  AdminConfirmStatusModal,
+  AdminEditPatientModal,
+  AdminEditTherapistModal,
+  AdminPatientProfileModal,
+  AdminTherapistCaseloadModal,
+} from '../components/admin/AdminModals';
+import AdminExercisePanel from '../components/admin/AdminExercisePanel';
+import AppointmentScheduler from '../components/appointments/AppointmentScheduler';
+import AdminBillingPanel from '../components/billing/AdminBillingPanel';
+import ClinicSettingsPanel from '../components/admin/ClinicSettingsPanel';
+import AdminReportsPanel from '../components/reports/AdminReportsPanel';
 import { useAuth } from '../context/AuthContext';
 import {
   assignPatientToTherapist,
   createAdminUser,
   getAdminActivity,
+  getAdminAnalytics,
+  getAdminClinicSettings,
+  getAdminExercises,
   getAdminOverview,
   getAdminPatients,
+  getAdminSessions,
   getAdminTherapists,
   getAdminUsers,
+  updateAdminPatient,
+  updateAdminTherapist,
   updateAdminUser,
 } from '../api/client';
-import { getRoleDisplayLabel } from '../utils/roles';
+import { getDefaultDashboardPage, getRoleDisplayLabel, isAdminRole } from '../utils/roles';
 
 function formatTimestamp(isoString) {
   if (!isoString) return '—';
@@ -41,30 +59,52 @@ function formatTimestamp(isoString) {
   });
 }
 
+const isTherapistActive = (therapist) =>
+  Boolean(
+    therapist &&
+      therapist.is_active &&
+      String(therapist.status || 'active').toLowerCase() !== 'inactive'
+  );
+
 const EVENT_BADGE_MAP = {
   user_registered: { cls: 'badge-primary', label: 'Account' },
   session_logged: { cls: 'badge-success', label: 'Session' },
   prescription_created: { cls: 'badge-warning', label: 'Prescription' },
 };
 
-const AdminDashboardPage = ({ onNavigate }) => {
-  const { user } = useAuth();
+const AdminDashboardPage = ({ onNavigate, initialTab = 'overview' }) => {
+  const { user, isAuthenticated } = useAuth();
+  const isAuthorizedAdmin = Boolean(isAuthenticated && isAdminRole(user?.role));
 
-  const [activeTab, setActiveTab] = useState('overview');
+  const [activeTab, setActiveTab] = useState(initialTab);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [feedbackBanner, setFeedbackBanner] = useState(null);
 
   // Real MongoDB state
   const [overview, setOverview] = useState(null);
+  const [clinicAnalytics, setClinicAnalytics] = useState(null);
+  const [analyticsPeriod, setAnalyticsPeriod] = useState('weekly');
   const [activities, setActivities] = useState([]);
   const [patients, setPatients] = useState([]);
   const [therapists, setTherapists] = useState([]);
+  const [clinicSessions, setClinicSessions] = useState([]);
+  const [exercisesData, setExercisesData] = useState({
+    exercises: [],
+    total: 0,
+    active_count: 0,
+    inactive_count: 0,
+  });
+  const [clinicSettings, setClinicSettings] = useState(null);
   const [usersData, setUsersData] = useState({ users: [], total: 0, page: 1, page_size: 10 });
 
   // Filters & pagination
   const [patientSearch, setPatientSearch] = useState('');
+  const [patientStatusFilter, setPatientStatusFilter] = useState('all');
   const [therapistSearch, setTherapistSearch] = useState('');
+  const [therapistStatusFilter, setTherapistStatusFilter] = useState('all');
+  const [sessionSearch, setSessionSearch] = useState('');
+  const [sessionStatusFilter, setSessionStatusFilter] = useState('');
   const [userSearch, setUserSearch] = useState('');
   const [userRoleFilter, setUserRoleFilter] = useState('');
   const [userStatusFilter, setUserStatusFilter] = useState('');
@@ -88,28 +128,57 @@ const AdminDashboardPage = ({ onNavigate }) => {
   const [createSubmitting, setCreateSubmitting] = useState(false);
   const [createError, setCreateError] = useState(null);
 
-  // Per-row action state
+  // Per-row action state & CRM detail/edit/confirm modals
   const [updatingUserId, setUpdatingUserId] = useState(null);
+  const [editUserModal, setEditUserModal] = useState(null);
+  const [editUserName, setEditUserName] = useState('');
+  const [editSubmitting, setEditSubmitting] = useState(false);
+  const [editError, setEditError] = useState(null);
+  const [profilePatientModal, setProfilePatientModal] = useState(null);
+  const [editPatientModal, setEditPatientModal] = useState(null);
+  const [editPatientSubmitting, setEditPatientSubmitting] = useState(false);
+  const [editPatientError, setEditPatientError] = useState(null);
+  const [editTherapistModal, setEditTherapistModal] = useState(null);
+  const [editTherapistSubmitting, setEditTherapistSubmitting] = useState(false);
+  const [editTherapistError, setEditTherapistError] = useState(null);
+  const [caseloadTherapistModal, setCaseloadTherapistModal] = useState(null);
+  const [statusConfirmTarget, setStatusConfirmTarget] = useState(null);
 
   const showToast = (msg, type = 'success') => {
     setFeedbackBanner({ msg, type });
     setTimeout(() => setFeedbackBanner(null), 4500);
   };
 
+  const loadCoreAdminData = useCallback(async () => {
+    const [ovRes, actRes, patRes, therRes, anRes, sessRes, exRes, clinicRes] = await Promise.all([
+      getAdminOverview(),
+      getAdminActivity(20),
+      getAdminPatients(),
+      getAdminTherapists(),
+      getAdminAnalytics(analyticsPeriod).catch(() => null),
+      getAdminSessions({ statusFilter: sessionStatusFilter || null, limit: 60 }).catch(() => null),
+      getAdminExercises().catch(() => null),
+      getAdminClinicSettings().catch(() => null),
+    ]);
+    setOverview(ovRes);
+    setActivities(actRes?.activities || []);
+    setPatients(patRes?.patients || []);
+    setTherapists(therRes?.therapists || []);
+    setClinicAnalytics(anRes);
+    setClinicSessions(sessRes?.sessions || []);
+    if (exRes) {
+      setExercisesData(exRes);
+    }
+    if (clinicRes) {
+      setClinicSettings(clinicRes);
+    }
+  }, [analyticsPeriod, sessionStatusFilter]);
+
   const fetchCoreAdminData = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const [ovRes, actRes, patRes, therRes] = await Promise.all([
-        getAdminOverview(),
-        getAdminActivity(20),
-        getAdminPatients(),
-        getAdminTherapists(),
-      ]);
-      setOverview(ovRes);
-      setActivities(actRes?.activities || []);
-      setPatients(patRes?.patients || []);
-      setTherapists(therRes?.therapists || []);
+      await loadCoreAdminData();
     } catch (err) {
       setError(
         err?.message ||
@@ -118,50 +187,101 @@ const AdminDashboardPage = ({ onNavigate }) => {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [loadCoreAdminData]);
+
+  const loadUsersList = useCallback(async () => {
+    const res = await getAdminUsers({
+      page: userPage,
+      pageSize: 10,
+      role: userRoleFilter || null,
+      isActive:
+        userStatusFilter === 'active'
+          ? true
+          : userStatusFilter === 'inactive'
+          ? false
+          : null,
+      search: userSearch || null,
+    });
+    setUsersData(res);
+  }, [userPage, userRoleFilter, userStatusFilter, userSearch]);
 
   const fetchUsersList = useCallback(async () => {
     try {
-      const res = await getAdminUsers({
-        page: userPage,
-        pageSize: 10,
-        role: userRoleFilter || null,
-        isActive:
-          userStatusFilter === 'active'
-            ? true
-            : userStatusFilter === 'inactive'
-            ? false
-            : null,
-        search: userSearch || null,
-      });
-      setUsersData(res);
+      await loadUsersList();
     } catch (err) {
       setError(err?.message || 'Unable to load user accounts.');
     }
-  }, [userPage, userRoleFilter, userStatusFilter, userSearch]);
+  }, [loadUsersList]);
 
   useEffect(() => {
-    fetchCoreAdminData();
-  }, [fetchCoreAdminData]);
+    if (!isAuthorizedAdmin) {
+      setLoading(false);
+      return undefined;
+    }
+    let cancelled = false;
+    loadCoreAdminData()
+      .then(() => {
+        if (!cancelled) setError(null);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setError(
+            err?.message ||
+              'Unable to connect to the clinic database. Please ensure the backend and MongoDB are available.'
+          );
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isAuthorizedAdmin, loadCoreAdminData]);
 
   useEffect(() => {
-    fetchUsersList();
-  }, [fetchUsersList]);
+    if (!isAuthorizedAdmin) return undefined;
+    let cancelled = false;
+    loadUsersList().catch((err) => {
+      if (!cancelled) {
+        setError(err?.message || 'Unable to load user accounts.');
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isAuthorizedAdmin, loadUsersList]);
 
   const handleRefreshAll = () => {
     fetchCoreAdminData();
     fetchUsersList();
   };
 
+  const openCreateModalWithRole = (defaultRole = 'physiotherapist') => {
+    setNewUserForm({ full_name: '', email: '', password: '', role: defaultRole });
+    setCreateError(null);
+    setCreateModalOpen(true);
+  };
+
   const handleToggleUserStatus = async (targetUser) => {
-    if (!targetUser || targetUser.id === user?.id) return;
-    setUpdatingUserId(targetUser.id);
+    if (!targetUser) return;
+    const targetId = targetUser.user_id || targetUser.id;
+    if (!targetId || targetId === user?.id) return;
+    setUpdatingUserId(targetId);
     try {
       const nextActive = !targetUser.is_active;
-      await updateAdminUser(targetUser.id, {
+      const statusPayload = {
         is_active: nextActive,
         status: nextActive ? 'active' : 'inactive',
-      });
+      };
+      if (targetUser.role === 'patient') {
+        await updateAdminPatient(targetId, statusPayload);
+      } else if (targetUser.role === 'physiotherapist' || targetUser.role === 'therapist') {
+        await updateAdminTherapist(targetId, statusPayload);
+      } else {
+        await updateAdminUser(targetId, statusPayload);
+      }
+      setStatusConfirmTarget(null);
       showToast(
         `${targetUser.full_name} has been ${nextActive ? 'activated' : 'deactivated'}.`
       );
@@ -173,12 +293,136 @@ const AdminDashboardPage = ({ onNavigate }) => {
     }
   };
 
+  const handleEditPatientSubmit = async (form) => {
+    if (!editPatientModal) return;
+    const trimmedName = form.full_name.trim();
+    if (trimmedName.length < 2) {
+      setEditPatientError('Full name must be at least 2 characters.');
+      return;
+    }
+
+    setEditPatientSubmitting(true);
+    setEditPatientError(null);
+    try {
+      const updated = await updateAdminPatient(editPatientModal.user_id || editPatientModal.id, {
+        full_name: trimmedName,
+        ...(form.injury_condition.trim() ? { injury_condition: form.injury_condition.trim() } : {}),
+        ...(form.affected_side ? { affected_side: form.affected_side } : {}),
+        ...(form.protocol_stage.trim() ? { protocol_stage: form.protocol_stage.trim() } : {}),
+      });
+      setEditPatientModal(null);
+      showToast(`Updated patient profile for ${updated.full_name}.`);
+      await Promise.all([fetchCoreAdminData(), fetchUsersList()]);
+    } catch (err) {
+      setEditPatientError(err?.message || 'Failed to update patient profile.');
+    } finally {
+      setEditPatientSubmitting(false);
+    }
+  };
+
+  const handleEditTherapistSubmit = async (form) => {
+    if (!editTherapistModal) return;
+    const trimmedName = form.full_name.trim();
+    if (trimmedName.length < 2) {
+      setEditTherapistError('Full name must be at least 2 characters.');
+      return;
+    }
+
+    setEditTherapistSubmitting(true);
+    setEditTherapistError(null);
+    try {
+      const updated = await updateAdminTherapist(editTherapistModal.user_id || editTherapistModal.id, {
+        full_name: trimmedName,
+        ...(form.specialty.trim() ? { specialty: form.specialty.trim() } : {}),
+        clinic_organization: form.clinic_organization.trim(),
+        license_number: form.license_number.trim(),
+        is_accepting_patients: Boolean(form.is_accepting_patients),
+      });
+      setEditTherapistModal(null);
+      showToast(`Updated clinician profile for ${updated.full_name}.`);
+      await Promise.all([fetchCoreAdminData(), fetchUsersList()]);
+    } catch (err) {
+      setEditTherapistError(err?.message || 'Failed to update clinician profile.');
+    } finally {
+      setEditTherapistSubmitting(false);
+    }
+  };
+
+  const handleExportClinicAnalyticsCsv = () => {
+    if (!clinicAnalytics) return;
+    const rows = [
+      ['Metric', 'Value'],
+      ['Period', clinicAnalytics.date_range_label || analyticsPeriod],
+      ['Total Patients', String(clinicAnalytics.total_patients ?? 0)],
+      ['Active Patients in Period', String(clinicAnalytics.active_patients_in_period ?? 0)],
+      ['Total Physiotherapists', String(clinicAnalytics.total_physiotherapists ?? 0)],
+      ['Completed Sessions', String(clinicAnalytics.completed_sessions_count ?? 0)],
+      ['Incomplete Sessions', String(clinicAnalytics.incomplete_sessions_count ?? 0)],
+      ['Total Reps Logged', String(clinicAnalytics.total_reps_completed ?? 0)],
+      ['Active Prescriptions', String(clinicAnalytics.active_prescriptions_count ?? 0)],
+      [
+        'Measured Quality Mean',
+        clinicAnalytics.measured_form_accuracy_pct != null
+          ? `${clinicAnalytics.measured_form_accuracy_pct}%`
+          : 'Unavailable',
+      ],
+    ];
+    const csv = rows
+      .map((row) => row.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(','))
+      .join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `clinic-analytics-${analyticsPeriod}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast(`Exported clinic analytics CSV for ${clinicAnalytics.date_range_label || analyticsPeriod}.`);
+  };
+
+  const openEditUserModal = (targetUser) => {
+    setEditUserModal(targetUser);
+    setEditUserName(targetUser.full_name || '');
+    setEditError(null);
+  };
+
+  const handleEditUserSubmit = async (e) => {
+    e.preventDefault();
+    if (!editUserModal) return;
+    const trimmed = editUserName.trim();
+    if (trimmed.length < 2) {
+      setEditError('Full name must be at least 2 characters.');
+      return;
+    }
+
+    setEditSubmitting(true);
+    setEditError(null);
+    try {
+      const updated = await updateAdminUser(editUserModal.id, { full_name: trimmed });
+      setEditUserModal(null);
+      showToast(`Updated account details for ${updated.full_name}.`);
+      await Promise.all([fetchUsersList(), fetchCoreAdminData()]);
+    } catch (err) {
+      setEditError(err?.message || 'Failed to update user details.');
+    } finally {
+      setEditSubmitting(false);
+    }
+  };
+
   const openAssignModal = (patient) => {
     setAssignModalPatient(patient);
-    const activeTherapists = therapists.filter((t) => t.is_active);
+    const currentActiveTherapists = therapists.filter(isTherapistActive);
+    const matchedActiveTherapist = currentActiveTherapists.find(
+      (t) =>
+        t.user_id === patient.assigned_therapist_id ||
+        t.therapist_profile_id === patient.assigned_therapist_id
+    );
     setSelectedTherapistId(
-      patient.assigned_therapist_id ||
-        (activeTherapists.length > 0 ? activeTherapists[0].user_id : '')
+      matchedActiveTherapist
+        ? matchedActiveTherapist.user_id
+        : currentActiveTherapists.length > 0
+        ? currentActiveTherapists[0].user_id
+        : ''
     );
     setAssignCondition(patient.injury_condition || '');
     setAssignError(null);
@@ -187,7 +431,19 @@ const AdminDashboardPage = ({ onNavigate }) => {
   const handleAssignSubmit = async (e) => {
     e.preventDefault();
     if (!assignModalPatient) return;
-    if (!selectedTherapistId) {
+
+    const patientTargetId = assignModalPatient.user_id || assignModalPatient.id;
+    if (!patientTargetId) {
+      setAssignError('Selected patient record is missing a valid account ID.');
+      return;
+    }
+
+    const activeSelection = therapists.find(
+      (t) =>
+        isTherapistActive(t) &&
+        (t.user_id === selectedTherapistId || t.therapist_profile_id === selectedTherapistId)
+    );
+    if (!selectedTherapistId || !activeSelection) {
       setAssignError('Please select an active physiotherapist.');
       return;
     }
@@ -195,15 +451,25 @@ const AdminDashboardPage = ({ onNavigate }) => {
     setAssignSubmitting(true);
     setAssignError(null);
     try {
-      const updated = await assignPatientToTherapist(assignModalPatient.user_id, {
-        therapist_user_id: selectedTherapistId,
+      const updated = await assignPatientToTherapist(patientTargetId, {
+        therapist_user_id: activeSelection.user_id,
         ...(assignCondition.trim() ? { injury_condition: assignCondition.trim() } : {}),
       });
+      setPatients((prev) =>
+        prev.map((p) => (p.user_id === updated.user_id ? { ...p, ...updated } : p))
+      );
       setAssignModalPatient(null);
       showToast(
-        `Assigned ${updated.full_name} to ${updated.assigned_therapist_name || 'physiotherapist'}.`
+        `Assigned ${updated.full_name} to ${updated.assigned_therapist_name || activeSelection.full_name}.`
       );
-      await fetchCoreAdminData();
+      try {
+        await loadCoreAdminData();
+      } catch (refreshErr) {
+        showToast(
+          `Assignment saved, but dashboard refresh failed: ${refreshErr?.message || 'Unable to refresh data.'}`,
+          'error'
+        );
+      }
     } catch (err) {
       setAssignError(err?.message || 'Failed to assign patient.');
     } finally {
@@ -239,6 +505,9 @@ const AdminDashboardPage = ({ onNavigate }) => {
   };
 
   const filteredPatients = patients.filter((p) => {
+    if (patientStatusFilter === 'active' && !p.is_active) return false;
+    if (patientStatusFilter === 'inactive' && p.is_active) return false;
+    if (patientStatusFilter === 'unassigned' && p.assigned_therapist_id) return false;
     if (!patientSearch.trim()) return true;
     const term = patientSearch.toLowerCase();
     return (
@@ -250,6 +519,9 @@ const AdminDashboardPage = ({ onNavigate }) => {
   });
 
   const filteredTherapists = therapists.filter((t) => {
+    const active = isTherapistActive(t);
+    if (therapistStatusFilter === 'active' && !active) return false;
+    if (therapistStatusFilter === 'inactive' && active) return false;
     if (!therapistSearch.trim()) return true;
     const term = therapistSearch.toLowerCase();
     return (
@@ -260,19 +532,75 @@ const AdminDashboardPage = ({ onNavigate }) => {
     );
   });
 
-  const activeTherapists = therapists.filter((t) => t.is_active);
+  const filteredSessions = clinicSessions.filter((s) => {
+    if (!sessionSearch.trim()) return true;
+    const term = sessionSearch.toLowerCase();
+    return (
+      s.patient_name?.toLowerCase().includes(term) ||
+      s.exercise_name?.toLowerCase().includes(term) ||
+      s.therapist_name?.toLowerCase().includes(term)
+    );
+  });
+
+  const activePatientsCount = patients.filter((p) => p.is_active).length;
+  const activeTherapists = therapists.filter(isTherapistActive);
   const totalUserPages = Math.max(1, Math.ceil((usersData.total || 0) / (usersData.page_size || 10)));
 
   const tabs = [
     { id: 'overview', label: 'Overview & Activity' },
+    { id: 'analytics', label: 'Clinic Analytics' },
     { id: 'patients', label: 'Patients & Assignments', count: patients.length },
     { id: 'therapists', label: 'Physiotherapists', count: therapists.length },
+    { id: 'appointments', label: 'Appointments' },
+    { id: 'billing', label: 'Billing & Payments' },
+    { id: 'reports', label: 'Reports & Exports' },
+    { id: 'exercises', label: 'Exercise Management', count: exercisesData.total || 0 },
+    { id: 'clinic', label: 'Clinic Profile & Settings' },
+    { id: 'sessions', label: 'Session Monitor', count: clinicSessions.length },
     { id: 'users', label: 'User Accounts', count: usersData.total || 0 },
   ];
 
+  if (!isAuthorizedAdmin) {
+    return (
+      <div className="dashboard-layout">
+        <Sidebar activePage={getDefaultDashboardPage(user?.role)} onNavigate={onNavigate} />
+        <main className="dashboard-content">
+          <Card style={{ maxWidth: 520, margin: '40px auto', textAlign: 'center', padding: 32 }}>
+            <AlertCircleIcon size={36} style={{ color: 'var(--danger-text)', marginBottom: 12 }} />
+            <h2 style={{ margin: '0 0 8px' }}>Administrator Access Required</h2>
+            <p style={{ color: 'var(--text-muted)', marginBottom: 20 }}>
+              You are not authorized to view the Admin Dashboard.
+            </p>
+            <Button
+              variant="primary"
+              onClick={() => onNavigate(isAuthenticated ? getDefaultDashboardPage(user?.role) : 'login')}
+            >
+              {isAuthenticated ? 'Go to My Dashboard' : 'Sign In'}
+            </Button>
+          </Card>
+        </main>
+      </div>
+    );
+  }
+
   return (
     <div className="dashboard-layout">
-      <Sidebar activePage="admin-dashboard" onNavigate={onNavigate} />
+      <Sidebar
+        activePage={
+          activeTab === 'exercises'
+            ? 'admin-exercises'
+            : activeTab === 'appointments'
+            ? 'admin-appointments'
+            : activeTab === 'billing'
+            ? 'admin-billing'
+            : activeTab === 'clinic'
+            ? 'admin-clinic-settings'
+            : activeTab === 'reports'
+            ? 'admin-reports'
+            : 'admin-dashboard'
+        }
+        onNavigate={onNavigate}
+      />
 
       <main className="dashboard-content">
         <PageHeader
@@ -398,14 +726,10 @@ const AdminDashboardPage = ({ onNavigate }) => {
                   title="Total Patients"
                   value={String(overview.total_patients)}
                   unit="Patients"
-                  trend={
-                    overview.unassigned_patients > 0
-                      ? `${overview.unassigned_patients} unassigned`
-                      : 'All patients assigned'
-                  }
+                  trend={`${activePatientsCount} active • ${overview.unassigned_patients} unassigned`}
                   trendDirection={overview.unassigned_patients > 0 ? 'neutral' : 'positive'}
                   icon={UserIcon}
-                  subtitle="Registered patient accounts"
+                  subtitle={`${activePatientsCount} active patient accounts`}
                 />
               </div>
 
@@ -414,22 +738,22 @@ const AdminDashboardPage = ({ onNavigate }) => {
                   title="Total Physiotherapists"
                   value={String(overview.total_physiotherapists)}
                   unit="Clinicians"
-                  trend={`${overview.active_prescriptions} active prescriptions`}
+                  trend={`${activeTherapists.length} active clinicians`}
                   trendDirection="positive"
                   icon={StethoscopeIcon}
-                  subtitle="Physiotherapists & therapists"
+                  subtitle={`${activeTherapists.length} available physiotherapists`}
                 />
               </div>
 
               <div className="col-3">
                 <ProgressCard
-                  title="Total Users"
-                  value={String(overview.total_users)}
-                  unit="Accounts"
-                  trend={`${overview.active_users} active accounts`}
+                  title="Active Prescriptions"
+                  value={String(overview.active_prescriptions)}
+                  unit="Active Rx"
+                  trend={`${overview.active_users} / ${overview.total_users} active users`}
                   trendDirection="positive"
                   icon={ShieldCheckIcon}
-                  subtitle="All clinic roles combined"
+                  subtitle="Active clinic exercise routines"
                 />
               </div>
 
@@ -445,7 +769,7 @@ const AdminDashboardPage = ({ onNavigate }) => {
                   }
                   trendDirection={overview.total_sessions > 0 ? 'positive' : 'neutral'}
                   icon={ActivityIcon}
-                  subtitle="Completed AI exercise sessions"
+                  subtitle="Logged AI exercise sessions"
                 />
               </div>
             </div>
@@ -522,10 +846,7 @@ const AdminDashboardPage = ({ onNavigate }) => {
                           size="sm"
                           fullWidth
                           icon={ShieldCheckIcon}
-                          onClick={() => {
-                            setCreateError(null);
-                            setCreateModalOpen(true);
-                          }}
+                          onClick={() => openCreateModalWithRole('physiotherapist')}
                         >
                           Provision Staff or Patient
                         </Button>
@@ -542,6 +863,15 @@ const AdminDashboardPage = ({ onNavigate }) => {
                           variant="outline"
                           size="sm"
                           fullWidth
+                          icon={ActivityIcon}
+                          onClick={() => setActiveTab('sessions')}
+                        >
+                          Monitor Clinic Sessions ({overview.total_sessions})
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          fullWidth
                           icon={DumbbellIcon}
                           onClick={() => onNavigate('exercises')}
                         >
@@ -549,8 +879,177 @@ const AdminDashboardPage = ({ onNavigate }) => {
                         </Button>
                       </div>
                     </Card>
+
+                    <Card
+                      title="Clinic Operations Coverage"
+                      subtitle="Supported modules vs features requiring backend APIs"
+                    >
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 10, fontSize: '0.84rem' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                          <span>Patient &amp; Clinician Roster</span>
+                          <span className="badge badge-success">Active</span>
+                        </div>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                          <span>Session Monitoring &amp; Analytics</span>
+                          <span className="badge badge-success">Active</span>
+                        </div>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                          <span>Appointment Scheduling</span>
+                          <span className="badge badge-success">Active</span>
+                        </div>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                          <span>Clinic Profile &amp; Settings</span>
+                          <span className="badge badge-success">Active</span>
+                        </div>
+                      </div>
+                    </Card>
                   </div>
                 </div>
+              </div>
+            )}
+
+            {/* Tab 1b: Clinic Rehabilitation Analytics */}
+            {activeTab === 'analytics' && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+                <Card
+                  title={`Clinic Analytics (${clinicAnalytics?.date_range_label || 'Weekly'})`}
+                  subtitle="Clinic-wide completed/incomplete sessions, clinician activity, and exercise usage from real MongoDB records"
+                  action={
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                      <NavigationTabs
+                        tabs={[
+                          { id: 'daily', label: 'Daily' },
+                          { id: 'weekly', label: 'Weekly' },
+                          { id: 'monthly', label: 'Monthly' },
+                        ]}
+                        activeTab={analyticsPeriod}
+                        onTabChange={setAnalyticsPeriod}
+                      />
+                      {clinicAnalytics && (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={handleExportClinicAnalyticsCsv}
+                        >
+                          Export CSV
+                        </Button>
+                      )}
+                    </div>
+                  }
+                >
+                  {!clinicAnalytics ? (
+                    <div style={{ padding: '1.5rem', color: 'var(--text-muted)' }}>
+                      Clinic analytics are currently unavailable. Click Refresh to retry.
+                    </div>
+                  ) : (
+                    <>
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 14, marginBottom: 16 }}>
+                        <div style={{ padding: '12px', borderRadius: 8, background: 'var(--bg-subtle)' }}>
+                          <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>Completed Sessions</div>
+                          <div style={{ fontSize: '1.4rem', fontWeight: 700 }}>{clinicAnalytics.completed_sessions_count}</div>
+                        </div>
+                        <div style={{ padding: '12px', borderRadius: 8, background: 'var(--bg-subtle)' }}>
+                          <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>Incomplete Sessions</div>
+                          <div style={{ fontSize: '1.4rem', fontWeight: 700 }}>{clinicAnalytics.incomplete_sessions_count}</div>
+                        </div>
+                        <div style={{ padding: '12px', borderRadius: 8, background: 'var(--bg-subtle)' }}>
+                          <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>Active Patients / Clinicians</div>
+                          <div style={{ fontSize: '1.4rem', fontWeight: 700 }}>
+                            {clinicAnalytics.active_patients_in_period} / {clinicAnalytics.active_physiotherapists_in_period}
+                          </div>
+                        </div>
+                        <div style={{ padding: '12px', borderRadius: 8, background: 'var(--bg-subtle)' }}>
+                          <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>Total Reps Logged</div>
+                          <div style={{ fontSize: '1.4rem', fontWeight: 700 }}>{clinicAnalytics.total_reps_completed}</div>
+                        </div>
+                        <div style={{ padding: '12px', borderRadius: 8, background: 'var(--bg-subtle)' }}>
+                          <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>Measured Quality Mean</div>
+                          <div style={{ fontSize: '1.4rem', fontWeight: 700 }}>
+                            {clinicAnalytics.measured_form_accuracy_pct != null
+                              ? `${clinicAnalytics.measured_form_accuracy_pct}%`
+                              : 'Unavailable'}
+                          </div>
+                        </div>
+                      </div>
+
+                      {clinicAnalytics.unavailable_notices?.length > 0 && (
+                        <ul style={{ margin: '0 0 12px', paddingLeft: 18, fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+                          {clinicAnalytics.unavailable_notices.map((msg, i) => (
+                            <li key={i}>{msg}</li>
+                          ))}
+                        </ul>
+                      )}
+                    </>
+                  )}
+                </Card>
+
+                {clinicAnalytics?.exercise_usage?.length > 0 && (
+                  <Card title="Exercise Utilization Breakdown" subtitle="Active shoulder catalog and historical exercise usage">
+                    <div className="data-table-wrapper">
+                      <table className="data-table">
+                        <thead>
+                          <tr>
+                            <th>Exercise</th>
+                            <th>Status</th>
+                            <th>Completed / Incomplete</th>
+                            <th>Total Reps</th>
+                            <th>Active Rx</th>
+                            <th>Quality Mean</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {clinicAnalytics.exercise_usage.map((ex) => (
+                            <tr key={ex.exercise_slug || ex.exercise_name}>
+                              <td style={{ fontWeight: 600 }}>{ex.exercise_name}</td>
+                              <td>
+                                <span className={`badge ${ex.is_active ? 'badge-success' : 'badge-neutral'}`}>
+                                  {ex.is_active ? 'Active' : 'Inactive'}
+                                </span>
+                              </td>
+                              <td>{ex.completed_sessions} / {ex.incomplete_sessions}</td>
+                              <td>{ex.total_reps}</td>
+                              <td>{ex.active_prescriptions_count}</td>
+                              <td>
+                                {ex.measured_form_accuracy_pct != null
+                                  ? `${ex.measured_form_accuracy_pct}%`
+                                  : 'Unavailable'}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </Card>
+                )}
+
+                {clinicAnalytics?.therapist_activity?.length > 0 && (
+                  <Card title="Physiotherapist Activity Overview" subtitle="Caseloads, active prescriptions, and period sessions">
+                    <div className="data-table-wrapper">
+                      <table className="data-table">
+                        <thead>
+                          <tr>
+                            <th>Clinician</th>
+                            <th>Role</th>
+                            <th>Assigned Patients</th>
+                            <th>Active Prescriptions</th>
+                            <th>Sessions in Period</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {clinicAnalytics.therapist_activity.map((t) => (
+                            <tr key={t.therapist_user_id}>
+                              <td style={{ fontWeight: 600 }}>{t.full_name}</td>
+                              <td style={{ textTransform: 'capitalize' }}>{t.role}</td>
+                              <td>{t.assigned_patients_count}</td>
+                              <td>{t.active_prescriptions_count}</td>
+                              <td>{t.sessions_in_period}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </Card>
+                )}
               </div>
             )}
 
@@ -558,23 +1057,44 @@ const AdminDashboardPage = ({ onNavigate }) => {
             {activeTab === 'patients' && (
               <Card
                 title="Patient Management & Clinician Assignment"
-                subtitle="View patient accounts, clinical profiles, and assign patients to active physiotherapists"
+                subtitle="Search patients, inspect session activity, edit permitted details, activate/deactivate, or assign clinicians"
                 action={
-                  <input
-                    type="text"
-                    placeholder="Search patients, condition, clinician..."
-                    value={patientSearch}
-                    onChange={(e) => setPatientSearch(e.target.value)}
-                    className="form-input"
-                    style={{ width: 250, padding: '6px 12px', fontSize: '0.85rem' }}
-                  />
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                    <input
+                      type="text"
+                      placeholder="Search patients, condition, clinician..."
+                      value={patientSearch}
+                      onChange={(e) => setPatientSearch(e.target.value)}
+                      className="form-input"
+                      style={{ width: 220, padding: '6px 12px', fontSize: '0.84rem' }}
+                    />
+                    <select
+                      aria-label="Filter patients by status"
+                      value={patientStatusFilter}
+                      onChange={(e) => setPatientStatusFilter(e.target.value)}
+                      className="form-select"
+                      style={{ width: 140, padding: '6px 10px', fontSize: '0.84rem' }}
+                    >
+                      <option value="all">All Patients</option>
+                      <option value="active">Active Only</option>
+                      <option value="unassigned">Unassigned</option>
+                      <option value="inactive">Inactive</option>
+                    </select>
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      onClick={() => openCreateModalWithRole('patient')}
+                    >
+                      + Add Patient
+                    </Button>
+                  </div>
                 }
               >
                 {filteredPatients.length === 0 ? (
                   <div style={{ padding: '2.5rem 1rem', textAlign: 'center', color: 'var(--text-muted)' }}>
                     {patients.length === 0
                       ? 'No patient accounts found in the database.'
-                      : `No patients match "${patientSearch}".`}
+                      : 'No patients match the current search or filter.'}
                   </div>
                 ) : (
                   <div className="data-table-wrapper">
@@ -586,57 +1106,88 @@ const AdminDashboardPage = ({ onNavigate }) => {
                           <th>Assigned Physiotherapist</th>
                           <th>Sessions / Rx</th>
                           <th>Account Status</th>
-                          <th>Action</th>
+                          <th>Actions</th>
                         </tr>
                       </thead>
                       <tbody>
-                        {filteredPatients.map((p) => (
-                          <tr key={p.user_id}>
-                            <td>
-                              <div style={{ fontWeight: 600, color: 'var(--text-main)' }}>{p.full_name}</div>
-                              <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>{p.email}</div>
-                            </td>
-                            <td>
-                              {p.injury_condition ? (
-                                <>
-                                  <div style={{ fontSize: '0.88rem' }}>{p.injury_condition}</div>
-                                  <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
-                                    {p.protocol_stage || 'Phase 1'}
-                                  </div>
-                                </>
-                              ) : (
-                                <span className="badge badge-neutral">Profile pending assignment</span>
-                              )}
-                            </td>
-                            <td>
-                              {p.assigned_therapist_name ? (
-                                <span className="badge badge-primary">{p.assigned_therapist_name}</span>
-                              ) : (
-                                <span className="badge badge-warning">Unassigned</span>
-                              )}
-                            </td>
-                            <td>
-                              <span style={{ fontSize: '0.86rem', color: 'var(--text-body)' }}>
-                                {p.sessions_count} sessions • {p.active_assignments_count} active Rx
-                              </span>
-                            </td>
-                            <td>
-                              <span className={`badge ${p.is_active ? 'badge-success' : 'badge-danger'}`}>
-                                {p.is_active ? 'Active' : 'Inactive'}
-                              </span>
-                            </td>
-                            <td>
-                              <Button
-                                variant="secondary"
-                                size="sm"
-                                disabled={!p.is_active || activeTherapists.length === 0}
-                                onClick={() => openAssignModal(p)}
-                              >
-                                {p.assigned_therapist_id ? 'Reassign' : 'Assign'}
-                              </Button>
-                            </td>
-                          </tr>
-                        ))}
+                        {filteredPatients.map((p) => {
+                          const pid = p.user_id || p.id;
+                          return (
+                            <tr key={pid}>
+                              <td>
+                                <div style={{ fontWeight: 600, color: 'var(--text-main)' }}>{p.full_name}</div>
+                                <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>{p.email}</div>
+                              </td>
+                              <td>
+                                {p.injury_condition ? (
+                                  <>
+                                    <div style={{ fontSize: '0.88rem' }}>{p.injury_condition}</div>
+                                    <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)', textTransform: 'capitalize' }}>
+                                      {p.protocol_stage || 'Phase 1'}
+                                      {p.affected_side ? ` • ${p.affected_side}` : ''}
+                                    </div>
+                                  </>
+                                ) : (
+                                  <span className="badge badge-neutral">Profile pending assignment</span>
+                                )}
+                              </td>
+                              <td>
+                                {p.assigned_therapist_name ? (
+                                  <span className="badge badge-primary">{p.assigned_therapist_name}</span>
+                                ) : (
+                                  <span className="badge badge-warning">Unassigned</span>
+                                )}
+                              </td>
+                              <td>
+                                <span style={{ fontSize: '0.86rem', color: 'var(--text-body)' }}>
+                                  {p.sessions_count} sessions • {p.active_assignments_count} active Rx
+                                </span>
+                              </td>
+                              <td>
+                                <span className={`badge ${p.is_active ? 'badge-success' : 'badge-danger'}`}>
+                                  {p.is_active ? 'Active' : 'Inactive'}
+                                </span>
+                              </td>
+                              <td>
+                                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                                  <Button
+                                    variant="outline"
+                                    size="sm"
+                                    onClick={() => setProfilePatientModal(p)}
+                                  >
+                                    Profile
+                                  </Button>
+                                  <Button
+                                    variant="outline"
+                                    size="sm"
+                                    onClick={() => {
+                                      setEditPatientError(null);
+                                      setEditPatientModal(p);
+                                    }}
+                                  >
+                                    Edit
+                                  </Button>
+                                  <Button
+                                    variant="secondary"
+                                    size="sm"
+                                    disabled={!p.is_active || activeTherapists.length === 0}
+                                    onClick={() => openAssignModal(p)}
+                                  >
+                                    {p.assigned_therapist_id ? 'Reassign' : 'Assign'}
+                                  </Button>
+                                  <Button
+                                    variant="outline"
+                                    size="sm"
+                                    disabled={updatingUserId === pid}
+                                    onClick={() => setStatusConfirmTarget({ ...p, role: 'patient' })}
+                                  >
+                                    {p.is_active ? 'Deactivate' : 'Activate'}
+                                  </Button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -648,23 +1199,43 @@ const AdminDashboardPage = ({ onNavigate }) => {
             {activeTab === 'therapists' && (
               <Card
                 title="Physiotherapist Directory"
-                subtitle="Clinicians authorized to monitor patient rosters and prescribe rehabilitation routines"
+                subtitle="Manage clinician profiles, intake availability, patient caseloads, and access status"
                 action={
-                  <input
-                    type="text"
-                    placeholder="Search physiotherapists..."
-                    value={therapistSearch}
-                    onChange={(e) => setTherapistSearch(e.target.value)}
-                    className="form-input"
-                    style={{ width: 240, padding: '6px 12px', fontSize: '0.85rem' }}
-                  />
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                    <input
+                      type="text"
+                      placeholder="Search physiotherapists..."
+                      value={therapistSearch}
+                      onChange={(e) => setTherapistSearch(e.target.value)}
+                      className="form-input"
+                      style={{ width: 200, padding: '6px 12px', fontSize: '0.84rem' }}
+                    />
+                    <select
+                      aria-label="Filter physiotherapists by status"
+                      value={therapistStatusFilter}
+                      onChange={(e) => setTherapistStatusFilter(e.target.value)}
+                      className="form-select"
+                      style={{ width: 135, padding: '6px 10px', fontSize: '0.84rem' }}
+                    >
+                      <option value="all">All Status</option>
+                      <option value="active">Active</option>
+                      <option value="inactive">Inactive</option>
+                    </select>
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      onClick={() => openCreateModalWithRole('physiotherapist')}
+                    >
+                      + Add Clinician
+                    </Button>
+                  </div>
                 }
               >
                 {filteredTherapists.length === 0 ? (
                   <div style={{ padding: '2.5rem 1rem', textAlign: 'center', color: 'var(--text-muted)' }}>
                     {therapists.length === 0
-                      ? 'No physiotherapist accounts found. Use "+ Provision Account" to create one.'
-                      : `No physiotherapists match "${therapistSearch}".`}
+                      ? 'No physiotherapist accounts found. Use "+ Add Clinician" to create one.'
+                      : 'No physiotherapists match the current search or filter.'}
                   </div>
                 ) : (
                   <div className="data-table-wrapper">
@@ -676,6 +1247,7 @@ const AdminDashboardPage = ({ onNavigate }) => {
                           <th>Specialty / Clinic</th>
                           <th>Assigned Patients</th>
                           <th>Status</th>
+                          <th>Actions</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -696,12 +1268,132 @@ const AdminDashboardPage = ({ onNavigate }) => {
                               </div>
                             </td>
                             <td>
-                              <strong>{t.assigned_patients_count}</strong> patients
+                              <button
+                                type="button"
+                                className="auth-link-btn"
+                                onClick={() => setCaseloadTherapistModal(t)}
+                              >
+                                <strong>{t.assigned_patients_count}</strong> patients
+                              </button>
                             </td>
                             <td>
                               <span className={`badge ${t.is_active ? 'badge-success' : 'badge-danger'}`}>
                                 {t.is_active ? 'Active' : 'Inactive'}
                               </span>
+                            </td>
+                            <td>
+                              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  onClick={() => setCaseloadTherapistModal(t)}
+                                >
+                                  Caseload
+                                </Button>
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  onClick={() => {
+                                    setEditTherapistError(null);
+                                    setEditTherapistModal(t);
+                                  }}
+                                >
+                                  Edit
+                                </Button>
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  disabled={updatingUserId === t.user_id}
+                                  onClick={() => setStatusConfirmTarget(t)}
+                                >
+                                  {t.is_active ? 'Deactivate' : 'Activate'}
+                                </Button>
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </Card>
+            )}
+
+            {/* Tab 4: Clinic Session Monitoring */}
+            {activeTab === 'sessions' && (
+              <Card
+                title="Rehabilitation Session Monitor"
+                subtitle="Read-only clinic log of patient exercise sessions and measured quality metrics"
+                action={
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    <input
+                      type="text"
+                      placeholder="Search patient, exercise, clinician..."
+                      value={sessionSearch}
+                      onChange={(e) => setSessionSearch(e.target.value)}
+                      className="form-input"
+                      style={{ width: 220, padding: '6px 10px', fontSize: '0.84rem' }}
+                    />
+                    <select
+                      aria-label="Filter sessions by completion"
+                      value={sessionStatusFilter}
+                      onChange={(e) => setSessionStatusFilter(e.target.value)}
+                      className="form-select"
+                      style={{ width: 150, padding: '6px 10px', fontSize: '0.84rem' }}
+                    >
+                      <option value="">All Sessions</option>
+                      <option value="completed">Completed</option>
+                      <option value="incomplete">Incomplete</option>
+                    </select>
+                  </div>
+                }
+              >
+                {filteredSessions.length === 0 ? (
+                  <div style={{ padding: '2.5rem 1rem', textAlign: 'center', color: 'var(--text-muted)' }}>
+                    No stored rehabilitation sessions match the current filters.
+                  </div>
+                ) : (
+                  <div className="data-table-wrapper">
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>Patient</th>
+                          <th>Exercise</th>
+                          <th>Reps / Sets</th>
+                          <th>Status</th>
+                          <th>Measured Quality</th>
+                          <th>Peak Angle</th>
+                          <th>Logged At</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {filteredSessions.map((s) => (
+                          <tr key={s.id}>
+                            <td>
+                              <div style={{ fontWeight: 600 }}>{s.patient_name}</div>
+                              <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                                {s.therapist_name ? `Clinician: ${s.therapist_name}` : 'Unassigned'}
+                              </div>
+                            </td>
+                            <td style={{ fontWeight: 500 }}>{s.exercise_name}</td>
+                            <td>
+                              {s.reps_completed} reps • {s.sets_completed} sets
+                            </td>
+                            <td>
+                              <span className={`badge ${s.is_incomplete ? 'badge-warning' : 'badge-success'}`}>
+                                {s.is_incomplete ? 'Incomplete' : 'Completed'}
+                              </span>
+                            </td>
+                            <td>
+                              {s.average_form_accuracy_pct != null
+                                ? `${s.average_form_accuracy_pct}%`
+                                : 'Unavailable'}
+                            </td>
+                            <td>
+                              {s.peak_angle_degrees != null ? `${s.peak_angle_degrees}°` : 'Unavailable'}
+                            </td>
+                            <td style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+                              {formatTimestamp(s.created_at)}
                             </td>
                           </tr>
                         ))}
@@ -805,18 +1497,27 @@ const AdminDashboardPage = ({ onNavigate }) => {
                                   {formatTimestamp(u.created_at)}
                                 </td>
                                 <td>
-                                  <Button
-                                    variant={u.is_active ? 'outline' : 'secondary'}
-                                    size="sm"
-                                    disabled={isSelf || updatingUserId === u.id}
-                                    onClick={() => handleToggleUserStatus(u)}
-                                  >
-                                    {updatingUserId === u.id
-                                      ? 'Updating...'
-                                      : u.is_active
-                                      ? 'Deactivate'
-                                      : 'Activate'}
-                                  </Button>
+                                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                                    <Button
+                                      variant="outline"
+                                      size="sm"
+                                      onClick={() => openEditUserModal(u)}
+                                    >
+                                      Edit
+                                    </Button>
+                                    <Button
+                                      variant={u.is_active ? 'outline' : 'secondary'}
+                                      size="sm"
+                                      disabled={isSelf || updatingUserId === u.id}
+                                      onClick={() => setStatusConfirmTarget(u)}
+                                    >
+                                      {updatingUserId === u.id
+                                        ? 'Updating...'
+                                        : u.is_active
+                                        ? 'Deactivate'
+                                        : 'Activate'}
+                                    </Button>
+                                  </div>
                                 </td>
                               </tr>
                             );
@@ -864,6 +1565,52 @@ const AdminDashboardPage = ({ onNavigate }) => {
                   </>
                 )}
               </Card>
+            )}
+
+            {/* Tab 7: Exercise Catalogue Management */}
+            {activeTab === 'exercises' && (
+              <AdminExercisePanel
+                exercisesData={exercisesData}
+                loading={loading}
+                onReload={fetchCoreAdminData}
+                onToast={showToast}
+              />
+            )}
+
+            {/* Tab 8: Clinic Appointment Scheduling */}
+            {activeTab === 'appointments' && (
+              <AppointmentScheduler
+                roleMode="admin"
+                patients={patients}
+                therapists={therapists}
+                clinicSettings={clinicSettings}
+                onToast={showToast}
+              />
+            )}
+
+            {/* Tab 9: Clinic Billing & Payment Management */}
+            {activeTab === 'billing' && (
+              <AdminBillingPanel
+                patients={patients}
+                clinicSettings={clinicSettings}
+                onToast={showToast}
+              />
+            )}
+
+            {/* Tab 10: Clinic Profile & Settings */}
+            {activeTab === 'clinic' && (
+              <ClinicSettingsPanel
+                key={clinicSettings?.updated_at || 'clinic-settings'}
+                initialSettings={clinicSettings}
+                onSaved={(updated) => setClinicSettings(updated)}
+                onReload={fetchCoreAdminData}
+                onToast={showToast}
+              />
+            )}
+
+            {/* Tab 11: Advanced Reports & Multi-Format Exports */}
+            {activeTab === 'reports' && (
+              <AdminReportsPanel onToast={showToast} />
             )}
           </>
         )}
@@ -1151,6 +1898,176 @@ const AdminDashboardPage = ({ onNavigate }) => {
               </form>
             </div>
           </div>
+        )}
+
+        {/* Edit User Details Modal */}
+        {editUserModal && (
+          <div
+            className="modal-overlay"
+            style={{
+              position: 'fixed',
+              inset: 0,
+              backgroundColor: 'var(--bg-overlay)',
+              backdropFilter: 'blur(4px)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              zIndex: 1000,
+              padding: '1rem',
+            }}
+          >
+            <div
+              style={{
+                background: 'var(--bg-card)',
+                borderRadius: 'var(--radius-lg)',
+                border: '1px solid var(--border-subtle)',
+                boxShadow: 'var(--shadow-lg)',
+                width: '100%',
+                maxWidth: 440,
+                overflow: 'hidden',
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  padding: '18px 22px',
+                  borderBottom: '1px solid var(--border-subtle)',
+                }}
+              >
+                <div>
+                  <h3 style={{ margin: 0, fontSize: '1.1rem', color: 'var(--text-main)' }}>
+                    Edit User Details
+                  </h3>
+                  <p style={{ margin: '2px 0 0', fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+                    {editUserModal.email} • {getRoleDisplayLabel(editUserModal.role)}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  aria-label="Close modal"
+                  onClick={() => setEditUserModal(null)}
+                  style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-muted)' }}
+                >
+                  <CloseIcon size={20} />
+                </button>
+              </div>
+
+              <form onSubmit={handleEditUserSubmit} style={{ padding: '20px 22px' }}>
+                {editError && (
+                  <div
+                    style={{
+                      padding: '10px 12px',
+                      marginBottom: 14,
+                      borderRadius: 'var(--radius-md)',
+                      background: 'var(--danger-bg)',
+                      border: '1px solid var(--danger-border)',
+                      color: 'var(--danger-text)',
+                      fontSize: '0.86rem',
+                    }}
+                  >
+                    {editError}
+                  </div>
+                )}
+
+                <div className="form-group">
+                  <label className="form-label" htmlFor="edit-user-name">Full Name</label>
+                  <input
+                    id="edit-user-name"
+                    type="text"
+                    className="form-input"
+                    required
+                    minLength={2}
+                    value={editUserName}
+                    onChange={(e) => setEditUserName(e.target.value)}
+                    disabled={editSubmitting}
+                  />
+                </div>
+
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, marginTop: 18 }}>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="md"
+                    disabled={editSubmitting}
+                    onClick={() => setEditUserModal(null)}
+                  >
+                    Cancel
+                  </Button>
+                  <Button type="submit" variant="primary" size="md" disabled={editSubmitting}>
+                    {editSubmitting ? 'Saving...' : 'Save Changes'}
+                  </Button>
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
+
+        {/* Phase 18 Clinic CRM Modals */}
+        {profilePatientModal && (
+          <AdminPatientProfileModal
+            key={`profile-${profilePatientModal.user_id || profilePatientModal.id}`}
+            patient={profilePatientModal}
+            formatTimestamp={formatTimestamp}
+            canAssign={profilePatientModal.is_active && activeTherapists.length > 0}
+            onClose={() => setProfilePatientModal(null)}
+            onOpenEdit={() => {
+              const target = profilePatientModal;
+              setProfilePatientModal(null);
+              setEditPatientError(null);
+              setEditPatientModal(target);
+            }}
+            onOpenAssign={() => {
+              const target = profilePatientModal;
+              setProfilePatientModal(null);
+              openAssignModal(target);
+            }}
+          />
+        )}
+
+        {editPatientModal && (
+          <AdminEditPatientModal
+            key={`edit-pat-${editPatientModal.user_id || editPatientModal.id}`}
+            patient={editPatientModal}
+            submitting={editPatientSubmitting}
+            error={editPatientError}
+            onClose={() => setEditPatientModal(null)}
+            onSubmit={handleEditPatientSubmit}
+          />
+        )}
+
+        {editTherapistModal && (
+          <AdminEditTherapistModal
+            key={`edit-pt-${editTherapistModal.user_id || editTherapistModal.id}`}
+            therapist={editTherapistModal}
+            submitting={editTherapistSubmitting}
+            error={editTherapistError}
+            onClose={() => setEditTherapistModal(null)}
+            onSubmit={handleEditTherapistSubmit}
+          />
+        )}
+
+        {caseloadTherapistModal && (
+          <AdminTherapistCaseloadModal
+            key={`caseload-${caseloadTherapistModal.user_id}`}
+            therapist={caseloadTherapistModal}
+            patients={patients}
+            onClose={() => setCaseloadTherapistModal(null)}
+            onReassignPatient={(pat) => {
+              setCaseloadTherapistModal(null);
+              openAssignModal(pat);
+            }}
+          />
+        )}
+
+        {statusConfirmTarget && (
+          <AdminConfirmStatusModal
+            target={statusConfirmTarget}
+            submitting={updatingUserId === (statusConfirmTarget.user_id || statusConfirmTarget.id)}
+            onCancel={() => setStatusConfirmTarget(null)}
+            onConfirm={() => handleToggleUserStatus(statusConfirmTarget)}
+          />
         )}
       </main>
     </div>

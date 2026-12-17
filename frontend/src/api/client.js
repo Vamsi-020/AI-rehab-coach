@@ -5,7 +5,31 @@
  * message extracted from the server's response body.
  */
 
-const BASE_URL = 'http://127.0.0.1:8000/api/v1';
+export function resolveApiBaseUrl() {
+  const configured =
+    typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.VITE_API_BASE_URL
+      ? String(import.meta.env.VITE_API_BASE_URL).trim()
+      : '';
+  if (configured) {
+    return configured.replace(/\/+$/, '');
+  }
+  const isProdBuild = Boolean(
+    typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.PROD
+  );
+  if (
+    isProdBuild &&
+    typeof window !== 'undefined' &&
+    window.location &&
+    window.location.hostname &&
+    window.location.hostname !== 'localhost' &&
+    window.location.hostname !== '127.0.0.1'
+  ) {
+    return `${window.location.origin}/api/v1`;
+  }
+  return 'http://127.0.0.1:8000/api/v1';
+}
+
+const BASE_URL = resolveApiBaseUrl();
 
 // ---------------------------------------------------------------------------
 // Core fetch wrapper
@@ -18,10 +42,13 @@ const BASE_URL = 'http://127.0.0.1:8000/api/v1';
  * @param {string} path   - Endpoint path relative to BASE_URL (e.g. '/auth/login')
  * @param {RequestInit} options - Fetch options (method, body, headers, …)
  * @returns {Promise<any>} Parsed JSON response body
- * @throws {Error} with a descriptive message on non-2xx responses
+ * @throws {Error} with a descriptive message on non-2xx or network responses
  */
 async function apiFetch(path, options = {}) {
-  const token = localStorage.getItem('rehab_token');
+  const token = typeof localStorage !== 'undefined' ? localStorage.getItem('rehab_token') : null;
+  const timeoutMs = typeof options.timeoutMs === 'number' ? options.timeoutMs : 15000;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timerId = controller && timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null;
 
   const headers = {
     'Content-Type': 'application/json',
@@ -29,28 +56,110 @@ async function apiFetch(path, options = {}) {
     ...(options.headers ?? {}),
   };
 
-  const response = await fetch(`${BASE_URL}${path}`, {
-    ...options,
-    headers,
-  });
-
-  // Parse body regardless of status — the server always returns JSON
-  let body;
+  let response;
   try {
-    body = await response.json();
-  } catch {
-    body = null;
+    response = await fetch(`${BASE_URL}${path}`, {
+      ...options,
+      headers,
+      signal: options.signal ?? controller?.signal,
+    });
+  } catch (networkErr) {
+    const isTimeout = networkErr?.name === 'AbortError';
+    const err = new Error(
+      isTimeout
+        ? `Request timed out after ${Math.round(timeoutMs / 1000)}s while connecting to ${BASE_URL}.`
+        : `Unable to reach the backend server at ${BASE_URL}. Ensure the FastAPI server is running and CORS allows this origin.`
+    );
+    err.isNetworkError = true;
+    err.isTimeout = isTimeout;
+    err.cause = networkErr;
+    throw err;
+  } finally {
+    if (timerId) clearTimeout(timerId);
+  }
+
+  // Parse body regardless of status — the server normally returns JSON
+  let body = null;
+  if (response.status !== 204) {
+    try {
+      body = await response.json();
+    } catch {
+      body = null;
+    }
   }
 
   if (!response.ok) {
-    // FastAPI returns { "detail": "..." } for errors
+    if (response.status === 401 && path !== '/auth/login' && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('auth:unauthorized'));
+    }
+    // FastAPI returns { "detail": "..." } or { "message": "..." } for errors
     const message =
       (body && (body.detail || body.message)) ||
       `Request failed with status ${response.status}`;
-    throw new Error(message);
+    const err = new Error(message);
+    err.status = response.status;
+    throw err;
   }
 
   return body;
+}
+
+async function apiFetchBlob(path, timeoutMs = 35000) {
+  const token = typeof localStorage !== 'undefined' ? localStorage.getItem('rehab_token') : null;
+  const headers = token ? { Authorization: `Bearer ${token}` } : {};
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timerId = controller && timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null;
+
+  let response;
+  try {
+    response = await fetch(`${BASE_URL}${path}`, {
+      headers,
+      signal: controller?.signal,
+    });
+  } catch (networkErr) {
+    const isTimeout = networkErr?.name === 'AbortError';
+    const err = new Error(
+      isTimeout
+        ? `File download timed out after ${Math.round(timeoutMs / 1000)}s while connecting to ${BASE_URL}.`
+        : `Unable to reach the backend server at ${BASE_URL}. Ensure the FastAPI server is running and CORS allows this origin.`
+    );
+    err.isNetworkError = true;
+    err.isTimeout = isTimeout;
+    err.cause = networkErr;
+    throw err;
+  } finally {
+    if (timerId) clearTimeout(timerId);
+  }
+
+  if (!response.ok) {
+    if (response.status === 401 && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('auth:unauthorized'));
+    }
+    let detail = `Download failed with status ${response.status}`;
+    try {
+      const errBody = await response.json();
+      if (errBody?.detail || errBody?.message) detail = errBody.detail || errBody.message;
+    } catch {
+      // ignore non-JSON error body
+    }
+    const err = new Error(detail);
+    err.status = response.status;
+    throw err;
+  }
+
+  return response.blob();
+}
+
+export function triggerBrowserFileDownload(blob, filename) {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  const url = window.URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(() => window.URL.revokeObjectURL(url), 1000);
 }
 
 // ---------------------------------------------------------------------------
@@ -153,8 +262,11 @@ export async function getMyProgress() {
  * (Phase 15)
  * @returns {object} DetailedProgressResponse
  */
-export async function getMyAnalytics() {
-  return apiFetch('/progress/analytics');
+export async function getMyAnalytics(period = 'all') {
+  const params = new URLSearchParams();
+  if (period) params.set('period', period);
+  const qs = params.toString() ? `?${params.toString()}` : '';
+  return apiFetch(`/progress/analytics${qs}`);
 }
 
 /**
@@ -173,11 +285,25 @@ export async function getMyHistory({ page = 1, pageSize = 20, exercise = null } 
  * Retrieve per-exercise performance breakdown.
  * (Phase 15)
  * @param {string|null} exercise - Optional exercise name filter
+ * @param {string} [period='all']
  * @returns {object[]} ExerciseAnalyticsSummary[]
  */
-export async function getMyExerciseProgress(exercise = null) {
-  const query = exercise ? `?exercise=${encodeURIComponent(exercise)}` : '';
+export async function getMyExerciseProgress(exercise = null, period = 'all') {
+  const params = new URLSearchParams();
+  if (exercise) params.set('exercise', exercise);
+  if (period) params.set('period', period);
+  const query = params.toString() ? `?${params.toString()}` : '';
   return apiFetch(`/progress/exercises${query}`);
+}
+
+/**
+ * Download the authenticated patient's PDF rehabilitation progress report.
+ * @param {'daily'|'weekly'|'monthly'} [period='weekly']
+ */
+export async function downloadMyProgressPdf(period = 'weekly') {
+  const blob = await apiFetchBlob(`/progress/report/pdf?period=${encodeURIComponent(period)}`);
+  triggerBrowserFileDownload(blob, `rehab-progress-report-${period}.pdf`);
+  return blob;
 }
 
 // ---------------------------------------------------------------------------
@@ -198,6 +324,55 @@ export async function getClinicianDashboard() {
  */
 export async function getClinicianPatientRoster() {
   return apiFetch('/therapist/patients');
+}
+
+/**
+ * Retrieve detailed profile, progress charts, session history, prescriptions,
+ * and clinical notes for a specific assigned patient.
+ * @param {string} patientId
+ * @returns {Promise<object>} PatientDetailProgressResponse
+ */
+export async function getTherapistAnalytics(period = 'weekly') {
+  return apiFetch(`/therapist/analytics?period=${encodeURIComponent(period)}`);
+}
+
+/**
+ * Retrieve detailed profile, progress charts, session history, prescriptions,
+ * and clinical notes for a specific assigned patient.
+ * @param {string} patientId
+ * @param {string} [period='all']
+ * @returns {Promise<object>} PatientDetailProgressResponse
+ */
+export async function getTherapistPatientProgress(patientId, period = 'all') {
+  const query = period ? `?period=${encodeURIComponent(period)}` : '';
+  return apiFetch(`/therapist/patients/${encodeURIComponent(patientId)}/progress${query}`);
+}
+
+/**
+ * Download a PDF progress report for an assigned patient (physiotherapist only).
+ * @param {string} patientId
+ * @param {'daily'|'weekly'|'monthly'} [period='weekly']
+ */
+export async function downloadPatientProgressPdf(patientId, period = 'weekly') {
+  const blob = await apiFetchBlob(
+    `/therapist/patients/${encodeURIComponent(patientId)}/report/pdf?period=${encodeURIComponent(period)}`
+  );
+  triggerBrowserFileDownload(blob, `patient-${patientId}-progress-${period}.pdf`);
+  return blob;
+}
+
+/**
+ * Save a physiotherapist clinical note on an assigned patient profile
+ * and optionally send a clinical_feedback notification.
+ * @param {string} patientId
+ * @param {{ note: string, send_notification?: boolean }} payload
+ * @returns {Promise<object>} PatientClinicalNoteResponse
+ */
+export async function saveTherapistPatientNote(patientId, payload) {
+  return apiFetch(`/therapist/patients/${encodeURIComponent(patientId)}/notes`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
 }
 
 /**
@@ -268,15 +443,38 @@ export async function getMyPrescriptions() {
 }
 
 // ---------------------------------------------------------------------------
-// Phase 17 — Patient Notifications
+// Phase 17 & Phase 24 — Unified Notifications & Preferences
 // ---------------------------------------------------------------------------
 
 /**
- * Retrieve all notifications for the authenticated patient.
- * @returns {Promise<object>} NotificationListResponse { notifications: [], unread_count, total }
+ * Retrieve notifications for the authenticated user (Admin, Physiotherapist, or Patient).
+ * @param {{ category?: string, unreadOnly?: boolean, limit?: number, offset?: number }} [opts]
+ * @returns {Promise<object>} NotificationListResponse { notifications: [], unread_count, total, total_all, category_unread_counts }
  */
-export async function getNotifications() {
-  return apiFetch('/notifications');
+export async function getNotifications(opts = {}) {
+  const params = new URLSearchParams();
+  if (opts?.category && opts.category !== 'all') {
+    params.set('category', opts.category);
+  }
+  if (opts?.unreadOnly) {
+    params.set('unread_only', 'true');
+  }
+  if (typeof opts?.limit === 'number') {
+    params.set('limit', String(opts.limit));
+  }
+  if (typeof opts?.offset === 'number' && opts.offset > 0) {
+    params.set('offset', String(opts.offset));
+  }
+  const qs = params.toString();
+  return apiFetch(qs ? `/notifications?${qs}` : '/notifications');
+}
+
+/**
+ * Retrieve lightweight unread notification count for polling.
+ * @returns {Promise<{ unread_count: number }>}
+ */
+export async function getUnreadNotificationCount() {
+  return apiFetch('/notifications/unread-count');
 }
 
 /**
@@ -290,6 +488,38 @@ export async function markNotificationRead(notificationId) {
   });
 }
 
+/**
+ * Mark all unread notifications (optionally within a category) as read.
+ * @param {string|null} [category=null]
+ * @returns {Promise<{ updated_count: number, unread_count: number, message: string }>}
+ */
+export async function markAllNotificationsRead(category = null) {
+  const qs = category && category !== 'all' ? `?category=${encodeURIComponent(category)}` : '';
+  return apiFetch(`/notifications/read-all${qs}`, {
+    method: 'PATCH',
+  });
+}
+
+/**
+ * Retrieve user notification category preferences.
+ * @returns {Promise<{ appointments: boolean, billing: boolean, rehabilitation: boolean, progress: boolean, updated_at: string|null }>}
+ */
+export async function getNotificationPreferences() {
+  return apiFetch('/notifications/preferences');
+}
+
+/**
+ * Update user notification category preferences.
+ * @param {{ appointments?: boolean, billing?: boolean, rehabilitation?: boolean, progress?: boolean }} payload
+ * @returns {Promise<object>}
+ */
+export async function updateNotificationPreferences(payload) {
+  return apiFetch('/notifications/preferences', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Step 2 — Administrator Portal
 // ---------------------------------------------------------------------------
@@ -300,6 +530,15 @@ export async function markNotificationRead(notificationId) {
  */
 export async function getAdminOverview() {
   return apiFetch('/admin/overview');
+}
+
+/**
+ * Retrieve clinic-wide rehabilitation analytics across a reporting period.
+ * @param {'daily'|'weekly'|'monthly'} [period='weekly']
+ * @returns {Promise<object>} AdminAnalyticsResponse
+ */
+export async function getAdminAnalytics(period = 'weekly') {
+  return apiFetch(`/admin/analytics?period=${encodeURIComponent(period)}`);
 }
 
 /**
@@ -390,4 +629,487 @@ export async function assignPatientToTherapist(patientId, payload) {
     method: 'PATCH',
     body: JSON.stringify(payload),
   });
+}
+
+/**
+ * Update permitted patient account and clinical profile fields (admin only).
+ * @param {string} patientId
+ * @param {object} payload
+ * @returns {Promise<object>} AdminPatientItem
+ */
+export async function updateAdminPatient(patientId, payload) {
+  return apiFetch(`/admin/patients/${encodeURIComponent(patientId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}
+
+/**
+ * Update permitted clinician account and profile fields (admin only).
+ * @param {string} therapistId
+ * @param {object} payload
+ * @returns {Promise<object>} AdminTherapistItem
+ */
+export async function updateAdminTherapist(therapistId, payload) {
+  return apiFetch(`/admin/therapists/${encodeURIComponent(therapistId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}
+
+/**
+ * Monitor stored clinic rehabilitation sessions (admin only).
+ * @param {{ patientId?: string|null, exerciseSlug?: string|null, statusFilter?: string|null, limit?: number }} opts
+ * @returns {Promise<object>} AdminSessionListResponse
+ */
+export async function getAdminSessions({
+  patientId = null,
+  exerciseSlug = null,
+  statusFilter = null,
+  limit = 50,
+} = {}) {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (patientId) params.set('patient_id', patientId);
+  if (exerciseSlug) params.set('exercise_slug', exerciseSlug);
+  if (statusFilter) params.set('status_filter', statusFilter);
+  return apiFetch(`/admin/sessions?${params.toString()}`);
+}
+
+/**
+ * List the full exercise catalogue including active & inactive exercises (admin only).
+ * @returns {Promise<object>} AdminExerciseListResponse
+ */
+export async function getAdminExercises() {
+  return apiFetch('/admin/exercises');
+}
+
+/**
+ * Create a new exercise in the global MongoDB exercise catalogue (admin only).
+ * @param {object} payload
+ * @returns {Promise<object>} ExerciseResponse
+ */
+export async function createAdminExercise(payload) {
+  return apiFetch('/admin/exercises', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+/**
+ * Update metadata/parameters of an existing exercise without altering its slug (admin only).
+ * @param {string} exerciseId
+ * @param {object} payload
+ * @returns {Promise<object>} ExerciseResponse
+ */
+export async function updateAdminExercise(exerciseId, payload) {
+  return apiFetch(`/admin/exercises/${encodeURIComponent(exerciseId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}
+
+/**
+ * Activate or deactivate an exercise in the global catalogue (admin only).
+ * Historical prescriptions and sessions remain intact.
+ * @param {string} exerciseId
+ * @param {boolean} isActive
+ * @returns {Promise<object>} ExerciseResponse
+ */
+export async function updateAdminExerciseStatus(exerciseId, isActive) {
+  return apiFetch(`/admin/exercises/${encodeURIComponent(exerciseId)}/status`, {
+    method: 'PATCH',
+    body: JSON.stringify({ is_active: Boolean(isActive) }),
+  });
+}
+
+// ── Appointment Scheduling & Calendar Management (Phase 20) ──────────────────
+
+/**
+ * List clinic (admin) or clinician-scoped (physiotherapist) appointments plus stats.
+ * @param {object} opts
+ * @returns {Promise<object>} AppointmentListResponse
+ */
+export async function getAppointments({
+  search = null,
+  statusFilter = null,
+  dateFilter = null,
+  dateFrom = null,
+  dateTo = null,
+  patientId = null,
+  therapistUserId = null,
+} = {}) {
+  const params = new URLSearchParams();
+  if (search && search.trim()) params.set('search', search.trim());
+  if (statusFilter && statusFilter !== 'all') params.set('status_filter', statusFilter);
+  if (dateFilter) params.set('date_filter', dateFilter);
+  if (dateFrom) params.set('date_from', dateFrom);
+  if (dateTo) params.set('date_to', dateTo);
+  if (patientId) params.set('patient_id', patientId);
+  if (therapistUserId) params.set('therapist_user_id', therapistUserId);
+  const qs = params.toString();
+  return apiFetch(`/appointments${qs ? `?${qs}` : ''}`);
+}
+
+/**
+ * Retrieve upcoming and historical appointments for the authenticated patient (read-only).
+ * @returns {Promise<object>} PatientAppointmentListResponse
+ */
+export async function getMyAppointments() {
+  return apiFetch('/appointments/my');
+}
+
+/**
+ * Retrieve role-scoped appointment statistics.
+ * @returns {Promise<object>} AppointmentStatsResponse
+ */
+export async function getAppointmentStats() {
+  return apiFetch('/appointments/stats');
+}
+
+/**
+ * Retrieve single appointment details.
+ * @param {string} appointmentId
+ * @returns {Promise<object>}
+ */
+export async function getAppointmentById(appointmentId) {
+  return apiFetch(`/appointments/${encodeURIComponent(appointmentId)}`);
+}
+
+/**
+ * Schedule a new appointment with overlap conflict validation.
+ * @param {object} payload
+ * @returns {Promise<object>} AppointmentResponse
+ */
+export async function createAppointment(payload) {
+  return apiFetch('/appointments', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+/**
+ * Update permitted appointment details (Admin or owning Physiotherapist).
+ * @param {string} appointmentId
+ * @param {object} payload
+ * @returns {Promise<object>} AppointmentResponse
+ */
+export async function updateAppointment(appointmentId, payload) {
+  return apiFetch(`/appointments/${encodeURIComponent(appointmentId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}
+
+/**
+ * Reschedule an appointment to a new date/time window.
+ * @param {string} appointmentId
+ * @param {object} payload
+ * @returns {Promise<object>} AppointmentResponse
+ */
+export async function rescheduleAppointment(appointmentId, payload) {
+  return apiFetch(`/appointments/${encodeURIComponent(appointmentId)}/reschedule`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}
+
+/**
+ * Cancel an appointment and release its time slot.
+ * @param {string} appointmentId
+ * @param {string|null} cancellationReason
+ * @returns {Promise<object>} AppointmentResponse
+ */
+export async function cancelAppointment(appointmentId, cancellationReason = null) {
+  return apiFetch(`/appointments/${encodeURIComponent(appointmentId)}/cancel`, {
+    method: 'PATCH',
+    body: JSON.stringify(
+      cancellationReason && cancellationReason.trim()
+        ? { cancellation_reason: cancellationReason.trim() }
+        : {}
+    ),
+  });
+}
+
+/**
+ * Update appointment status (Confirmed, Completed, No-show, Scheduled, Cancelled).
+ * @param {string} appointmentId
+ * @param {{ status: string, clinical_notes?: string, cancellation_reason?: string }} payload
+ * @returns {Promise<object>} AppointmentResponse
+ */
+export async function updateAppointmentStatus(appointmentId, payload) {
+  return apiFetch(`/appointments/${encodeURIComponent(appointmentId)}/status`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}
+
+// ── Clinic Billing & Payment Management (Phase 21) ───────────────────────────
+
+/**
+ * Retrieve clinic-wide billing analytics, monthly revenue, and patient directory (Admin only).
+ * @returns {Promise<object>} AdminBillingDashboardResponse
+ */
+export async function getAdminBillingDashboard() {
+  return apiFetch('/billing/dashboard');
+}
+
+/**
+ * Search and filter clinic invoices (Admin only).
+ * @param {object} opts
+ * @returns {Promise<object>} InvoiceListResponse
+ */
+export async function getBillingInvoices({
+  search = null,
+  statusFilter = null,
+  patientId = null,
+  dateFrom = null,
+  dateTo = null,
+} = {}) {
+  const params = new URLSearchParams();
+  if (search && search.trim()) params.set('search', search.trim());
+  if (statusFilter && statusFilter !== 'all') params.set('status_filter', statusFilter);
+  if (patientId) params.set('patient_id', patientId);
+  if (dateFrom) params.set('date_from', dateFrom);
+  if (dateTo) params.set('date_to', dateTo);
+  const qs = params.toString();
+  return apiFetch(`/billing/invoices${qs ? `?${qs}` : ''}`);
+}
+
+/**
+ * Create a new patient invoice (Admin only; backend computes final totals).
+ * @param {object} payload
+ * @returns {Promise<object>} InvoiceResponse
+ */
+export async function createBillingInvoice(payload) {
+  return apiFetch('/billing/invoices', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+/**
+ * Edit an eligible unpaid invoice with zero payments (Admin only).
+ * @param {string} invoiceId
+ * @param {object} payload
+ * @returns {Promise<object>} InvoiceResponse
+ */
+export async function updateBillingInvoice(invoiceId, payload) {
+  return apiFetch(`/billing/invoices/${encodeURIComponent(invoiceId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}
+
+/**
+ * Void an unpaid invoice without deleting financial records (Admin only).
+ * @param {string} invoiceId
+ * @param {string|null} voidReason
+ * @returns {Promise<object>} InvoiceResponse
+ */
+export async function voidBillingInvoice(invoiceId, voidReason = null) {
+  return apiFetch(`/billing/invoices/${encodeURIComponent(invoiceId)}/void`, {
+    method: 'POST',
+    body: JSON.stringify(
+      voidReason && voidReason.trim() ? { void_reason: voidReason.trim() } : {}
+    ),
+  });
+}
+
+/**
+ * Record a manual payment against an invoice (Admin only).
+ * @param {string} invoiceId
+ * @param {object} payload
+ * @returns {Promise<object>} { payment, invoice }
+ */
+export async function recordBillingPayment(invoiceId, payload) {
+  return apiFetch(`/billing/invoices/${encodeURIComponent(invoiceId)}/payments`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+/**
+ * Retrieve clinic payment history (Admin only).
+ * @param {object} opts
+ * @returns {Promise<object>} PaymentListResponse
+ */
+export async function getBillingPayments({
+  patientId = null,
+  invoiceId = null,
+  paymentMethod = null,
+} = {}) {
+  const params = new URLSearchParams();
+  if (patientId) params.set('patient_id', patientId);
+  if (invoiceId) params.set('invoice_id', invoiceId);
+  if (paymentMethod && paymentMethod !== 'all') params.set('payment_method', paymentMethod);
+  const qs = params.toString();
+  return apiFetch(`/billing/payments${qs ? `?${qs}` : ''}`);
+}
+
+/**
+ * Retrieve read-only invoices, balances, and payments for the authenticated patient.
+ * @returns {Promise<object>} PatientBillingSummaryResponse
+ */
+export async function getMyBilling() {
+  return apiFetch('/billing/my');
+}
+
+/**
+ * Retrieve read-only billing summary for an assigned patient (Physiotherapist / Admin).
+ * @param {string} patientId
+ * @returns {Promise<object>} PatientBillingSummaryResponse
+ */
+export async function getPatientBillingSummary(patientId) {
+  return apiFetch(`/billing/patients/${encodeURIComponent(patientId)}/summary`);
+}
+
+/**
+ * Retrieve single invoice detail.
+ * @param {string} invoiceId
+ * @returns {Promise<object>} InvoiceResponse
+ */
+export async function getBillingInvoiceDetail(invoiceId) {
+  return apiFetch(`/billing/invoices/${encodeURIComponent(invoiceId)}`);
+}
+
+/**
+ * Download formatted PDF invoice (Admin or owning Patient).
+ * @param {string} invoiceId
+ * @param {string} [invoiceNumber]
+ */
+export async function downloadInvoicePdf(invoiceId, invoiceNumber = null) {
+  const blob = await apiFetchBlob(`/billing/invoices/${encodeURIComponent(invoiceId)}/pdf`);
+  const safeName = invoiceNumber ? `${invoiceNumber}.pdf` : `invoice-${invoiceId}.pdf`;
+  triggerBrowserFileDownload(blob, safeName);
+  return blob;
+}
+
+// ── Clinic Profile & Settings (Phase 22) ─────────────────────────────────────
+
+/**
+ * Retrieve read-only public/operational clinic profile for authenticated users.
+ * @returns {Promise<object>} PublicClinicProfileResponse
+ */
+export async function getClinicProfile() {
+  return apiFetch('/clinic/profile');
+}
+
+/**
+ * Retrieve complete clinic configuration and notification preferences (Admin only).
+ * @returns {Promise<object>} ClinicSettingsResponse
+ */
+export async function getAdminClinicSettings() {
+  return apiFetch('/clinic/settings');
+}
+
+/**
+ * Update Clinic Profile & Settings (Admin only).
+ * @param {object} payload
+ * @returns {Promise<object>} ClinicSettingsResponse
+ */
+export async function updateAdminClinicSettings(payload) {
+  return apiFetch('/clinic/settings', {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}
+
+// ── Advanced Reports & Exports (Phase 23) ───────────────────────────────────
+
+/**
+ * Retrieve Admin clinic reports across overview, patient activity, physio workload,
+ * appointments, billing, exercise usage, and period comparisons.
+ */
+export async function getAdminReports({
+  dateFrom = null,
+  dateTo = null,
+  granularity = 'monthly',
+} = {}) {
+  const params = new URLSearchParams({ granularity });
+  if (dateFrom) params.set('date_from', dateFrom);
+  if (dateTo) params.set('date_to', dateTo);
+  return apiFetch(`/reports/admin?${params.toString()}`);
+}
+
+/** Download Admin CSV report for a selected dataset section. */
+export async function downloadAdminReportCsv({
+  section = 'summary',
+  dateFrom = null,
+  dateTo = null,
+  granularity = 'monthly',
+} = {}) {
+  const params = new URLSearchParams({ section, granularity });
+  if (dateFrom) params.set('date_from', dateFrom);
+  if (dateTo) params.set('date_to', dateTo);
+  const blob = await apiFetchBlob(`/reports/admin/export/csv?${params.toString()}`);
+  triggerBrowserFileDownload(blob, `clinic-report-${section}-${granularity}.csv`);
+  return blob;
+}
+
+/** Download multi-sheet Excel (.xlsx) workbook for Admin clinic reports. */
+export async function downloadAdminReportXlsx({
+  dateFrom = null,
+  dateTo = null,
+  granularity = 'monthly',
+} = {}) {
+  const params = new URLSearchParams({ granularity });
+  if (dateFrom) params.set('date_from', dateFrom);
+  if (dateTo) params.set('date_to', dateTo);
+  const blob = await apiFetchBlob(`/reports/admin/export/xlsx?${params.toString()}`);
+  triggerBrowserFileDownload(blob, `clinic-analytics-${granularity}.xlsx`);
+  return blob;
+}
+
+/** Download Admin Clinic Operations & Analytics PDF report. */
+export async function downloadAdminReportPdf({
+  dateFrom = null,
+  dateTo = null,
+  granularity = 'monthly',
+} = {}) {
+  const params = new URLSearchParams({ granularity });
+  if (dateFrom) params.set('date_from', dateFrom);
+  if (dateTo) params.set('date_to', dateTo);
+  const blob = await apiFetchBlob(`/reports/admin/export/pdf?${params.toString()}`);
+  triggerBrowserFileDownload(blob, `clinic-analytics-${granularity}.pdf`);
+  return blob;
+}
+
+/** Retrieve Physiotherapist caseload progress, adherence, ROM, and appointment reports. */
+export async function getTherapistReports({
+  dateFrom = null,
+  dateTo = null,
+  granularity = 'monthly',
+} = {}) {
+  const params = new URLSearchParams({ granularity });
+  if (dateFrom) params.set('date_from', dateFrom);
+  if (dateTo) params.set('date_to', dateTo);
+  return apiFetch(`/reports/therapist?${params.toString()}`);
+}
+
+/** Download authorized assigned patient progress report to PDF (Physiotherapist). */
+export async function downloadTherapistPatientPdfReport(patientId, period = 'weekly') {
+  const blob = await apiFetchBlob(
+    `/reports/therapist/patients/${encodeURIComponent(patientId)}/export/pdf?period=${encodeURIComponent(period)}`
+  );
+  triggerBrowserFileDownload(blob, `patient-${patientId}-report-${period}.pdf`);
+  return blob;
+}
+
+/** Retrieve authenticated patient's personal rehabilitation & appointment history report. */
+export async function getPatientReports({
+  period = 'all',
+  dateFrom = null,
+  dateTo = null,
+} = {}) {
+  const params = new URLSearchParams({ period });
+  if (dateFrom) params.set('date_from', dateFrom);
+  if (dateTo) params.set('date_to', dateTo);
+  return apiFetch(`/reports/patient?${params.toString()}`);
+}
+
+/** Download personal patient progress report PDF via /reports/patient/export/pdf. */
+export async function downloadPatientPersonalPdfReport(period = 'weekly') {
+  const blob = await apiFetchBlob(`/reports/patient/export/pdf?period=${encodeURIComponent(period)}`);
+  triggerBrowserFileDownload(blob, `rehab-personal-report-${period}.pdf`);
+  return blob;
 }

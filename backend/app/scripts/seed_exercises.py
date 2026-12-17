@@ -35,7 +35,7 @@ EXERCISES = [
             "Hold at the top for 2 seconds before lowering.",
             "Do not lock knee hyperextension.",
         ],
-        "is_active": True,
+        "is_active": False,
     },
     {
         "slug": "supine-straight-leg-raise",
@@ -56,7 +56,7 @@ EXERCISES = [
             "Raise leg to 45° and hold for 2 seconds.",
             "Lower slowly — resist gravity on the way down.",
         ],
-        "is_active": True,
+        "is_active": False,
     },
     {
         "slug": "wall-slide-squat",
@@ -77,7 +77,7 @@ EXERCISES = [
             "Keep knees aligned over second toe.",
             "Push through heels on the way back up.",
         ],
-        "is_active": True,
+        "is_active": False,
     },
     {
         "slug": "shoulder-abduction-scapular",
@@ -140,13 +140,13 @@ EXERCISES = [
             "Drive through heels to lift hips to a straight line.",
             "Squeeze glutes at the top — hold for 3 seconds.",
         ],
-        "is_active": True,
+        "is_active": False,
     },
 ]
 
 
 async def seed() -> None:
-    """Connect to MongoDB and insert missing exercises without duplicating or deleting data."""
+    """Connect to MongoDB and insert missing exercises without duplicating or overwriting data."""
     print("Connecting to MongoDB...")
     await db_manager.connect()
 
@@ -191,5 +191,45 @@ async def seed() -> None:
         await db_manager.disconnect()
 
 
+async def sync_exercise_activation() -> None:
+    """Connect to MongoDB and sync reversible is_active status for existing exercises."""
+    print("Connecting to MongoDB...")
+    await db_manager.connect()
+
+    try:
+        col = db_manager.get_collection(Collections.EXERCISES)
+        if col is None:
+            print("ERROR: Could not get exercises collection — database is currently unreachable.")
+            return
+
+        updated = 0
+        skipped = 0
+        now = datetime.now(timezone.utc)
+
+        for ex in EXERCISES:
+            slug = ex["slug"]
+            existing = await col.find_one({"$or": [{"slug": slug}, {"name": ex["name"]}]})
+            desired_active = bool(ex.get("is_active", True))
+            if existing is not None and existing.get("is_active", True) != desired_active:
+                await col.update_one(
+                    {"_id": existing["_id"]},
+                    {"$set": {"is_active": desired_active, "updated_at": now}},
+                )
+                updated += 1
+                print(f"  [SYNC] {slug} -> is_active={desired_active}")
+            else:
+                skipped += 1
+                print(f"  [SKIP] {slug} (is_active={desired_active})")
+
+        print(f"\nDone. {updated} activation-synced, {skipped} unchanged.")
+    finally:
+        await db_manager.disconnect()
+
+
 if __name__ == "__main__":
-    asyncio.run(seed())
+    import sys
+
+    if "--sync-activation" in sys.argv:
+        asyncio.run(sync_exercise_activation())
+    else:
+        asyncio.run(seed())

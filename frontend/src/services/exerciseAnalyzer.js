@@ -11,7 +11,6 @@
 
 import {
   MOVEMENT_STATES,
-  EXERCISE_DEFINITIONS,
   getExerciseDefinition,
 } from './exerciseDefinitions.js';
 import { createAngleEngine } from './jointAngleService.js';
@@ -29,10 +28,18 @@ export class ExerciseAnalyzer {
    * @param {number} [options.consecutiveFramesToTransition=2]
    */
   constructor(exercise, options = {}) {
-    this.definition =
+    const resolved =
       typeof exercise === 'string'
         ? getExerciseDefinition(exercise)
-        : exercise || EXERCISE_DEFINITIONS['knee-flexion'];
+        : exercise && typeof exercise === 'object'
+        ? exercise
+        : null;
+
+    if (!resolved) {
+      throw new Error(`Unsupported exercise: "${exercise}"`);
+    }
+
+    this.definition = resolved;
 
     this.options = {
       preferredSide: options.preferredSide || options.selectedSide || 'auto',
@@ -53,6 +60,9 @@ export class ExerciseAnalyzer {
     this.recentAngles = [];
     this.maxHistorySize = 5;
     this.activeJointKey = null;
+    this.lostTrackingFrames = 0;
+    this.lastTorsoCenter = null;
+    this.lastBodyScale = null;
   }
 
   /**
@@ -73,10 +83,18 @@ export class ExerciseAnalyzer {
    * @param {string|object} exercise
    */
   setExercise(exercise) {
-    this.definition =
+    const resolved =
       typeof exercise === 'string'
         ? getExerciseDefinition(exercise)
-        : exercise || EXERCISE_DEFINITIONS['knee-flexion'];
+        : exercise && typeof exercise === 'object'
+        ? exercise
+        : null;
+
+    if (!resolved) {
+      throw new Error(`Unsupported exercise: "${exercise}"`);
+    }
+
+    this.definition = resolved;
     this.reset();
   }
 
@@ -91,6 +109,9 @@ export class ExerciseAnalyzer {
     this.smoothedAngle = null;
     this.recentAngles = [];
     this.activeJointKey = null;
+    this.lostTrackingFrames = 0;
+    this.lastTorsoCenter = null;
+    this.lastBodyScale = null;
   }
 
   /**
@@ -105,12 +126,12 @@ export class ExerciseAnalyzer {
     const { primaryJoints, defaultSide, startingPosition, movementDirection } = this.definition;
     const pref = this.options.preferredSide;
 
-    // 1. If explicit side preferred ('left' or 'right')
+    // 1. If explicit side preferred ('left' or 'right') — strictly honor it, never silently switch sides
     if (pref === 'left' || pref === 'right') {
       const match = primaryJoints.find((j) => j.toLowerCase().startsWith(pref));
-      if (match && angles[match]?.isValid) {
+      if (match) {
         this.activeJointKey = match;
-        return { jointKey: match, angleObj: angles[match] };
+        return { jointKey: match, angleObj: angles[match] || null };
       }
     }
 
@@ -229,47 +250,51 @@ export class ExerciseAnalyzer {
     const { minConfidence } = this.definition;
     const threshold = this.options.minConfidence ?? minConfidence;
     const pref = this.options.preferredSide;
-    const isShoulderAbduction = Boolean(this.definition.id?.includes('shoulder-abduction'));
 
-    // For shoulder abduction when side is auto: either left or right arm should be valid
-    if (isShoulderAbduction && (pref === 'auto' || !pref)) {
-      const checkSide = (landmarks) => {
-        let missing = 0;
-        let lowest = 1.0;
-        let hasLow = false;
-        for (const name of landmarks) {
-          const lm = pose.byName[name];
-          if (
-            !lm ||
-            typeof lm.x !== 'number' ||
-            Number.isNaN(lm.x) ||
-            typeof lm.y !== 'number' ||
-            Number.isNaN(lm.y)
-          ) {
-            missing++;
-          } else {
-            const vis = typeof lm.visibility === 'number' ? lm.visibility : (lm.isValid ? 1.0 : 0);
-            lowest = Math.min(lowest, vis);
-            if (vis < threshold) hasLow = true;
+    // For exercises supporting both left and right sides in auto mode: pass if either side is visible
+    if (this.definition.sideRequiredLandmarks && (pref === 'auto' || !pref)) {
+      const leftList = this.definition.sideRequiredLandmarks.left;
+      const rightList = this.definition.sideRequiredLandmarks.right;
+      if (leftList && rightList) {
+        const checkSide = (landmarks) => {
+          let missing = 0;
+          let lowest = 1.0;
+          let hasLow = false;
+          for (const name of landmarks) {
+            const lm = pose.byName[name];
+            if (
+              !lm ||
+              typeof lm.x !== 'number' ||
+              Number.isNaN(lm.x) ||
+              typeof lm.y !== 'number' ||
+              Number.isNaN(lm.y)
+            ) {
+              missing++;
+            } else {
+              const vis = typeof lm.visibility === 'number' ? lm.visibility : (lm.isValid ? 1.0 : 0);
+              lowest = Math.min(lowest, vis);
+              if (vis < threshold) hasLow = true;
+            }
           }
+          return { ok: missing === 0 && !hasLow, missing, lowest, hasLow };
+        };
+
+        const leftCheck = checkSide(leftList);
+        const rightCheck = checkSide(rightList);
+
+        if (leftCheck.ok || rightCheck.ok) {
+          const bestConf = Math.max(leftCheck.ok ? leftCheck.lowest : 0, rightCheck.ok ? rightCheck.lowest : 0);
+          return { ok: true, missingCount: 0, minConfidence: bestConf, hasLowConfidence: false };
         }
-        return { ok: missing === 0 && !hasLow, missing, lowest, hasLow };
-      };
 
-      const leftCheck = checkSide(['leftShoulder', 'leftElbow']);
-      const rightCheck = checkSide(['rightShoulder', 'rightElbow']);
-
-      if (leftCheck.ok || rightCheck.ok) {
-        const bestConf = Math.max(leftCheck.ok ? leftCheck.lowest : 0, rightCheck.ok ? rightCheck.lowest : 0);
-        return { ok: true, missingCount: 0, minConfidence: bestConf, hasLowConfidence: false };
+        const minMissing = Math.min(leftCheck.missing, rightCheck.missing);
+        return {
+          ok: false,
+          missingCount: minMissing,
+          minConfidence: Math.max(leftCheck.lowest, rightCheck.lowest),
+          hasLowConfidence: minMissing === 0 && (leftCheck.hasLow || rightCheck.hasLow),
+        };
       }
-
-      return {
-        ok: false,
-        missingCount: Math.min(leftCheck.missing, rightCheck.missing),
-        minConfidence: Math.max(leftCheck.lowest, rightCheck.lowest),
-        hasLowConfidence: true,
-      };
     }
 
     // Explicit side preference or standard exercise: determine required landmarks for this side
@@ -319,6 +344,12 @@ export class ExerciseAnalyzer {
     // 1. Verify required landmark presence
     const lmCheck = this.verifyRequiredLandmarks(pose);
     if (lmCheck.missingCount > 0) {
+      this.lostTrackingFrames++;
+      if (this.lostTrackingFrames >= 15) {
+        this.hasReachedTargetInRep = false;
+        this.smoothedAngle = null;
+        this.recentAngles = [];
+      }
       this.transitionTo(MOVEMENT_STATES.INVALID);
       return this.formatOutput({
         state: MOVEMENT_STATES.INVALID,
@@ -330,6 +361,12 @@ export class ExerciseAnalyzer {
     }
 
     if (lmCheck.hasLowConfidence || !lmCheck.ok) {
+      this.lostTrackingFrames++;
+      if (this.lostTrackingFrames >= 15) {
+        this.hasReachedTargetInRep = false;
+        this.smoothedAngle = null;
+        this.recentAngles = [];
+      }
       this.transitionTo(MOVEMENT_STATES.LOW_CONFIDENCE);
       return this.formatOutput({
         state: MOVEMENT_STATES.LOW_CONFIDENCE,
@@ -340,6 +377,8 @@ export class ExerciseAnalyzer {
       });
     }
 
+    this.lostTrackingFrames = 0;
+
     // 2. Obtain angles (using provided or computing on the fly)
     const angles = providedAngles || this.angleEngine.calculateAll(pose);
     const { jointKey, angleObj } = this.resolveActiveJoint(angles);
@@ -348,6 +387,7 @@ export class ExerciseAnalyzer {
       this.transitionTo(MOVEMENT_STATES.INVALID);
       return this.formatOutput({
         state: MOVEMENT_STATES.INVALID,
+        primaryJoint: jointKey,
         angles,
         valid: false,
         confidence: angleObj?.confidence ?? 0,
@@ -356,8 +396,41 @@ export class ExerciseAnalyzer {
       });
     }
 
+    // Check for sudden camera movement / framing jumps using torso telemetry when present
+    let cameraUnstable = false;
+    if (pose?.torsoCenter && typeof pose.bodyScale === 'number' && pose.bodyScale > 0) {
+      if (this.lastTorsoCenter && this.lastBodyScale) {
+        const dx = pose.torsoCenter.x - this.lastTorsoCenter.x;
+        const dy = pose.torsoCenter.y - this.lastTorsoCenter.y;
+        const shiftRatio = Math.sqrt(dx * dx + dy * dy) / Math.max(this.lastBodyScale, 0.05);
+        const scaleChangeRatio = Math.abs(pose.bodyScale - this.lastBodyScale) / this.lastBodyScale;
+        if (shiftRatio > 0.65 || scaleChangeRatio > 0.4) {
+          cameraUnstable = true;
+        }
+      }
+      this.lastTorsoCenter = { ...pose.torsoCenter };
+      this.lastBodyScale = pose.bodyScale;
+    }
+
     const currentAngle = angleObj.angle;
     const confidence = angleObj.confidence;
+
+    if (cameraUnstable) {
+      return this.formatOutput({
+        state: this.currentState,
+        primaryJoint: jointKey,
+        angle: this.smoothedAngle !== null ? Math.round(this.smoothedAngle * 10) / 10 : currentAngle,
+        targetAngle: def.targetPosition.angle,
+        startAngle: def.startingPosition.angle,
+        angles,
+        confidence,
+        valid: true,
+        feedback: 'Camera or framing shifted quickly. Hold steady in view.',
+        progressPct: 0,
+        cameraUnstable: true,
+        timestamp,
+      });
+    }
 
     // 3. Smooth angle with EMA (default alpha = 0.65) to reject high-frequency jitter while preserving responsiveness
     const alpha = this.options.smoothingAlpha ?? 0.65;
@@ -482,11 +555,29 @@ export class ExerciseAnalyzer {
           nextState = MOVEMENT_STATES.START;
           feedback = feedbackRules.start;
           this.hasReachedTargetInRep = false;
+        } else if (inTargetZone) {
+          nextState = MOVEMENT_STATES.TARGET;
+          feedback = feedbackRules.target;
+          this.hasReachedTargetInRep = true;
         } else {
-          nextState = MOVEMENT_STATES.RETURNING;
-          feedback = this.hasReachedTargetInRep
-            ? feedbackRules.returning
-            : feedbackRules.incomplete;
+          const isResumingForward =
+            !this.hasReachedTargetInRep &&
+            this.recentAngles.length >= 3 &&
+            (isDecreasing
+              ? this.recentAngles[this.recentAngles.length - 1] <
+                this.recentAngles[0] - 5
+              : this.recentAngles[this.recentAngles.length - 1] >
+                this.recentAngles[0] + 5);
+
+          if (isResumingForward) {
+            nextState = MOVEMENT_STATES.MOVING;
+            feedback = feedbackRules.moving;
+          } else {
+            nextState = MOVEMENT_STATES.RETURNING;
+            feedback = this.hasReachedTargetInRep
+              ? feedbackRules.returning
+              : feedbackRules.incomplete;
+          }
         }
         break;
 
@@ -497,12 +588,12 @@ export class ExerciseAnalyzer {
 
     this.transitionTo(nextState);
 
-    // 6. Posture / Alignment checks (e.g. Squat torso lean)
+    // 6. Posture / Alignment checks (evaluated safely only when optional landmarks are valid)
     let postureAlert = null;
     if (postureRules && pose && angles) {
       if (postureRules.minHipAngle) {
-        const leftHipAngle = angles.leftHip?.angle;
-        const rightHipAngle = angles.rightHip?.angle;
+        const leftHipAngle = angles.leftHip?.isValid ? angles.leftHip.angle : null;
+        const rightHipAngle = angles.rightHip?.isValid ? angles.rightHip.angle : null;
         const activeHipAngle =
           typeof leftHipAngle === 'number' && typeof rightHipAngle === 'number'
             ? (leftHipAngle + rightHipAngle) / 2
@@ -513,6 +604,48 @@ export class ExerciseAnalyzer {
           activeHipAngle < postureRules.minHipAngle
         ) {
           postureAlert = postureRules.excessiveLeanWarning;
+        }
+      }
+
+      if (!postureAlert && postureRules.minWorkingKneeAngle && this.currentState !== MOVEMENT_STATES.START) {
+        const workingKneeKey = jointKey.toLowerCase().startsWith('right') ? 'rightKnee' : 'leftKnee';
+        const kneeAngleObj = angles[workingKneeKey];
+        if (
+          kneeAngleObj?.isValid &&
+          typeof kneeAngleObj.angle === 'number' &&
+          kneeAngleObj.angle < postureRules.minWorkingKneeAngle
+        ) {
+          postureAlert = postureRules.kneeBendWarning;
+        }
+      }
+
+      if (!postureAlert && postureRules.maxBilateralKneeDiff) {
+        if (angles.leftKnee?.isValid && angles.rightKnee?.isValid) {
+          if (Math.abs(angles.leftKnee.angle - angles.rightKnee.angle) > postureRules.maxBilateralKneeDiff) {
+            postureAlert = postureRules.asymmetryWarning;
+          }
+        }
+      }
+
+      if (!postureAlert && postureRules.maxBilateralHipDiff) {
+        if (angles.leftHip?.isValid && angles.rightHip?.isValid) {
+          if (Math.abs(angles.leftHip.angle - angles.rightHip.angle) > postureRules.maxBilateralHipDiff) {
+            postureAlert = postureRules.asymmetryWarning;
+          }
+        }
+      }
+
+      if (!postureAlert && postureRules.maxShoulderTiltRatio && pose.byName) {
+        const ls = pose.byName.leftShoulder;
+        const rs = pose.byName.rightShoulder;
+        if (ls?.isValid && rs?.isValid) {
+          const shoulderWidth = Math.hypot(ls.x - rs.x, ls.y - rs.y);
+          if (shoulderWidth > 0.05) {
+            const tiltRatio = Math.abs(ls.y - rs.y) / shoulderWidth;
+            if (tiltRatio > postureRules.maxShoulderTiltRatio) {
+              postureAlert = postureRules.shoulderTiltWarning;
+            }
+          }
         }
       }
     }
@@ -569,6 +702,7 @@ export class ExerciseAnalyzer {
       feedback: params.feedback || '',
       progressPct: params.progressPct ?? 0,
       postureAlert: params.postureAlert || null,
+      cameraUnstable: Boolean(params.cameraUnstable),
       timestamp: params.timestamp || performance.now(),
     };
   }
@@ -581,6 +715,6 @@ export class ExerciseAnalyzer {
  * @param {object} [options]
  * @returns {ExerciseAnalyzer}
  */
-export function createExerciseAnalyzer(exercise = 'knee-flexion', options = {}) {
+export function createExerciseAnalyzer(exercise, options = {}) {
   return new ExerciseAnalyzer(exercise, options);
 }

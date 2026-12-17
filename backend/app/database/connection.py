@@ -7,7 +7,17 @@ from pymongo.errors import ConnectionFailure, ServerSelectionTimeoutError
 from backend.app.core.config import settings
 from backend.app.core.logging import logger
 
-_URI_CREDS_RE = re.compile(r"(mongodb(?:\+srv)?://)([^:@\s]+):([^@\s]+)@", re.IGNORECASE)
+_URI_CREDS_RE = re.compile(r"(mongodb(?:\+srv)?://)([^\s/:]+):([^\s/]+)@", re.IGNORECASE)
+
+
+def _extract_safe_host(uri: str) -> str:
+    """Extract only the host[:port] portion of a MongoDB URI without exposing credentials."""
+    if not uri or "://" not in uri:
+        return "unknown"
+    rest = uri.split("://", 1)[1]
+    host_part = rest.rsplit("@", 1)[1] if "@" in rest else rest
+    host = host_part.split("/", 1)[0].split("?", 1)[0]
+    return host or "unknown"
 
 
 def sanitize_connection_error(exc: Exception) -> str:
@@ -16,6 +26,11 @@ def sanitize_connection_error(exc: Exception) -> str:
     if settings.MONGODB_URI and settings.MONGODB_URI in raw:
         raw = raw.replace(settings.MONGODB_URI, "<redacted-mongodb-uri>")
     raw = _URI_CREDS_RE.sub(r"\1***:***@", raw)
+    if "TLSV1_ALERT_INTERNAL_ERROR" in raw:
+        return (
+            f"{type(exc).__name__}: {raw} "
+            "[Hint: Atlas rejected the TLS handshake — check MongoDB Atlas Network Access IP whitelist or network firewall]"
+        )
     return f"{type(exc).__name__}: {raw}" if raw else type(exc).__name__
 
 
@@ -29,7 +44,11 @@ class MongoDBManager:
 
     async def connect(self) -> None:
         """Initialize Motor client and attempt connection ping."""
-        logger.info(f"Initializing MongoDB client for database: '{settings.MONGODB_DB_NAME}'...")
+        safe_host = _extract_safe_host(settings.MONGODB_URI)
+        logger.info(
+            f"Initializing MongoDB client for database '{settings.MONGODB_DB_NAME}' "
+            f"(target host: '{safe_host}')..."
+        )
         client_kwargs = {
             "maxPoolSize": settings.MONGODB_MAX_POOL_SIZE,
             "minPoolSize": settings.MONGODB_MIN_POOL_SIZE,
