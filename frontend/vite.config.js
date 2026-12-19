@@ -16,6 +16,28 @@ export default defineConfig({
           if (id.includes('node_modules/react') || id.includes('node_modules/react-dom')) {
             return 'vendor-react';
           }
+          if (
+            id.includes('/src/pages/AdminDashboardPage') ||
+            id.includes('\\src\\pages\\AdminDashboardPage') ||
+            id.includes('/src/components/admin/') ||
+            id.includes('\\src\\components\\admin\\') ||
+            id.includes('/src/components/billing/AdminBillingPanel') ||
+            id.includes('\\src\\components\\billing\\AdminBillingPanel') ||
+            id.includes('/src/components/reports/AdminReportsPanel') ||
+            id.includes('\\src\\components\\reports\\AdminReportsPanel')
+          ) {
+            return 'portal-admin';
+          }
+          if (
+            id.includes('/src/pages/PhysioDashboardPage') ||
+            id.includes('\\src\\pages\\PhysioDashboardPage') ||
+            id.includes('/src/components/therapist/') ||
+            id.includes('\\src\\components\\therapist\\') ||
+            id.includes('/src/components/reports/PhysioReportsPanel') ||
+            id.includes('\\src\\components\\reports\\PhysioReportsPanel')
+          ) {
+            return 'portal-physio';
+          }
           return undefined;
         },
       },

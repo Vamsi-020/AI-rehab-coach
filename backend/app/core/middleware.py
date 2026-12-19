@@ -47,8 +47,14 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         # Referrer policy: send full URL for same-origin, origin only for cross-origin HTTPS
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
 
-        # Permissions policy: camera strictly restricted to self (required for pose detection)
-        response.headers["Permissions-Policy"] = "camera=(self), microphone=(), geolocation=()"
+        # Permissions policy: camera and microphone restricted strictly to same origin (pose + two-way voice coaching)
+        response.headers["Permissions-Policy"] = "camera=(self), microphone=(self), geolocation=()"
+
+        # Enforce HSTS when served behind HTTPS / trusted proxy termination
+        forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+        is_https = request.url.scheme == "https" or (settings.TRUST_PROXY_HEADERS and forwarded_proto == "https")
+        if is_https:
+            response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
 
         # Disable caching for authentication & private clinical API responses
         if any(request.url.path.startswith(prefix) for prefix in _NO_STORE_PREFIXES):
@@ -139,6 +145,13 @@ class RateLimiterMiddleware(BaseHTTPMiddleware):
             is_test_runtime
             or request.method == "OPTIONS"
             or request.url.path in ("/api/health", "/api/v1/health")
+            or (
+                request.method in ("GET", "HEAD")
+                and (
+                    request.url.path.startswith("/assets/")
+                    or request.url.path in ("/favicon.svg", "/icons.svg")
+                )
+            )
         ):
             return await call_next(request)
 

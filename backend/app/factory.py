@@ -1,9 +1,12 @@
 """FastAPI application factory module."""
 
 from contextlib import asynccontextmanager
-from typing import AsyncGenerator
-from fastapi import FastAPI
+from pathlib import Path
+from typing import AsyncGenerator, Optional
+from fastapi import FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from backend.app.core.config import settings
 from backend.app.core.exceptions import register_exception_handlers
 from backend.app.core.logging import logger
@@ -41,7 +44,48 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     logger.info(f"Shutting down {settings.PROJECT_NAME}...")
 
 
-def create_application() -> FastAPI:
+_DEFAULT_FRONTEND_DIST_DIR = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+
+
+def _mount_frontend_spa(app: FastAPI, dist_dir: Path) -> None:
+    """Serve built Vite assets and SPA index.html from FastAPI without intercepting /api/* routes."""
+    resolved_dist = dist_dir.resolve()
+    index_file = resolved_dist / "index.html"
+    assets_dir = resolved_dist / "assets"
+
+    if assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="frontend-assets")
+
+    if not index_file.is_file():
+        return
+
+    no_cache_headers = {"Cache-Control": "no-store, no-cache, must-revalidate"}
+
+    @app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
+    def serve_frontend_root():
+        return FileResponse(index_file, headers=no_cache_headers)
+
+    @app.api_route("/{full_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
+    def serve_frontend_spa(full_path: str):
+        normalized = full_path.lstrip("/")
+        if normalized == "api" or normalized.startswith("api/"):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="API endpoint not found",
+            )
+
+        if normalized:
+            try:
+                candidate = (resolved_dist / normalized).resolve()
+                if candidate.is_relative_to(resolved_dist) and candidate.is_file():
+                    return FileResponse(candidate)
+            except (OSError, ValueError):
+                pass
+
+        return FileResponse(index_file, headers=no_cache_headers)
+
+
+def create_application(frontend_dist_dir: Optional[Path] = None) -> FastAPI:
     """Create, configure, and return the FastAPI application instance."""
     app = FastAPI(
         title=settings.PROJECT_NAME,
@@ -96,5 +140,9 @@ def create_application() -> FastAPI:
 
     # Register API v1 modular router (includes /api/v1/health, /api/v1/..., etc.)
     app.include_router(api_v1_router, prefix=settings.API_V1_STR)
+
+    # Serve single-domain built React/Vite frontend when dist/ exists (never shadows /api/* routes)
+    dist_dir = frontend_dist_dir if frontend_dist_dir is not None else _DEFAULT_FRONTEND_DIST_DIR
+    _mount_frontend_spa(app, dist_dir)
 
     return app

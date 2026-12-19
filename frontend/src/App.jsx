@@ -13,6 +13,7 @@ import ProgressPage from './pages/ProgressPage';
 import PhysioDashboardPage from './pages/PhysioDashboardPage';
 import NotificationsPage from './pages/NotificationsPage';
 import PatientAppShell from './components/patient/PatientAppShell';
+import ErrorBoundary from './components/common/ErrorBoundary';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { NotificationProvider } from './context/NotificationContext';
 import {
@@ -265,10 +266,32 @@ function AppContent() {
     isAuthenticated && isPatientRole(user?.role) && !PUBLIC_PAGES.includes(effectivePage)
   );
 
+  const handleRecoveryHome = useCallback(() => {
+    persistSessionExercise(null);
+    setSessionPrescription(null);
+    const safeTarget = isAuthenticated
+      ? isPatientRole(user?.role)
+        ? 'patient-dashboard'
+        : resolveAccessiblePage('landing', isAuthenticated, user?.role)
+      : 'landing';
+    navigateTo(safeTarget);
+  }, [isAuthenticated, navigateTo, user?.role]);
+
   if (isPatientAppMode) {
     return (
       <PatientAppShell activePage={effectivePage} onNavigate={navigateTo}>
-        {renderCurrentPage()}
+        <ErrorBoundary
+          key={effectivePage}
+          title="Unable to Open Exercise or Patient View"
+          fallbackLabel="Back to Patient Home"
+          onFallbackNavigate={() => {
+            persistSessionExercise(null);
+            setSessionPrescription(null);
+            navigateTo('patient-dashboard');
+          }}
+        >
+          {renderCurrentPage()}
+        </ErrorBoundary>
       </PatientAppShell>
     );
   }
@@ -278,19 +301,27 @@ function AppContent() {
       {/* Main Top Navigation */}
       <Navbar activePage={effectivePage} onNavigate={navigateTo} />
 
-      {/* Dynamic Main View */}
-      {renderCurrentPage()}
+      {/* Dynamic Main View protected by ErrorBoundary */}
+      <ErrorBoundary
+        key={effectivePage}
+        fallbackLabel="Back to Home"
+        onFallbackNavigate={handleRecoveryHome}
+      >
+        {renderCurrentPage()}
+      </ErrorBoundary>
     </div>
   );
 }
 
 function App() {
   return (
-    <AuthProvider>
-      <NotificationProvider>
-        <AppContent />
-      </NotificationProvider>
-    </AuthProvider>
+    <ErrorBoundary title="Application Startup Recovery" fallbackLabel="Reload Application">
+      <AuthProvider>
+        <NotificationProvider>
+          <AppContent />
+        </NotificationProvider>
+      </AuthProvider>
+    </ErrorBoundary>
   );
 }
 

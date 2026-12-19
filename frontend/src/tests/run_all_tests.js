@@ -29,6 +29,8 @@ const suites = [
   'phase10_ai_accuracy.test.js',
   'phase11_analytics.test.js',
   'phase12_voice_guidance.test.js',
+  'bilingual_voice_coach.test.js',
+  'session_render_guard.test.js',
   'phase13_security.test.js',
   'phase14_deployment.test.js',
   'opening_animation.test.js',

@@ -1168,6 +1168,230 @@
   gap: 0;
 }
 
+/* Mobile & Expanded Screen Layout for AI Rehabilitation Session */
+.session-page-layout .dashboard-content {
+  overflow-x: hidden;
+  padding-bottom: calc(96px + env(safe-area-inset-bottom, 0px));
+}
+
+.session-main-column {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.session-page-layout.session-page-expanded {
+  position: fixed;
+  inset: 0;
+  z-index: 85;
+  width: 100%;
+  height: 100vh;
+  height: 100dvh;
+  min-height: 100vh;
+  min-height: 100dvh;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  background: var(--bg-app, #f8fafc);
+  display: block;
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.session-page-layout.session-page-expanded .sidebar {
+  display: none;
+}
+
+.patient-app-mode .session-page-layout.session-page-expanded .dashboard-content,
+.session-page-layout.session-page-expanded .dashboard-content {
+  max-width: 100%;
+  width: 100%;
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+  padding: 8px 16px calc(104px + env(safe-area-inset-bottom, 0px));
+}
+
+.session-page-layout.session-page-expanded .page-header {
+  order: 0;
+  margin-bottom: 8px;
+  padding-bottom: 6px;
+}
+
+.session-page-layout.session-page-expanded .page-header p,
+.session-page-layout.session-page-expanded .page-badge {
+  display: none;
+}
+
+.session-page-layout.session-page-expanded #clinician-instructions-banner {
+  order: 2;
+  margin: 10px 0 0;
+  padding: 10px 14px;
+}
+
+.session-page-layout.session-page-expanded .session-container {
+  order: 1;
+  grid-template-columns: 1fr;
+  gap: 14px;
+}
+
+/* Reorder visual blocks in Expanded Mode so Camera fills the viewport first while keeping everything scrollable below */
+.session-page-layout.session-page-expanded .pose-camera-wrapper {
+  order: 1;
+}
+.session-page-layout.session-page-expanded .session-expanded-quickbar {
+  order: 2;
+}
+.session-page-layout.session-page-expanded .coaching-banner {
+  order: 3;
+}
+.session-page-layout.session-page-expanded .session-voice-captions {
+  order: 4;
+}
+.session-page-layout.session-page-expanded .session-top-toolbar {
+  order: 5;
+  margin-top: 12px;
+  margin-bottom: 8px;
+}
+.session-page-layout.session-page-expanded .session-audio-prefs {
+  order: 6;
+}
+.session-page-layout.session-page-expanded .session-controls-dock {
+  order: 7;
+}
+
+.session-page-layout.session-page-expanded .pose-camera-expanded .camera-preview-frame {
+  height: calc(100vh - 175px);
+  height: calc(100dvh - 175px);
+  min-height: 430px;
+  max-height: 860px;
+}
+
+.session-expanded-quickbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  margin-top: 10px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface, #ffffff);
+  border: 1px solid var(--border-subtle, #e2e8f0);
+  box-shadow: var(--shadow-sm);
+}
+
+.session-expand-fab {
+  position: fixed;
+  right: 16px;
+  bottom: calc(18px + env(safe-area-inset-bottom, 0px));
+  z-index: 95;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 10px 16px;
+  border-radius: 9999px;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  background: var(--primary-600, #2563eb);
+  color: #ffffff;
+  font-size: 0.84rem;
+  font-weight: 700;
+  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.24);
+  cursor: pointer;
+  transition: transform 0.16s ease, background-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.session-expand-fab:hover {
+  background: var(--primary-700, #1d4ed8);
+  transform: translateY(-1px);
+}
+
+.session-expand-fab.is-expanded {
+  background: #0f172a;
+}
+
+.patient-app-mode.has-bottom-nav .session-expand-fab {
+  bottom: calc(82px + env(safe-area-inset-bottom, 0px));
+}
+
+@media (max-width: 540px) {
+  .camera-preview-frame {
+    height: clamp(290px, 48vh, 420px);
+    height: clamp(290px, 48dvh, 420px);
+  }
+
+  .session-page-layout.session-page-expanded .pose-camera-expanded .camera-preview-frame {
+    height: calc(100vh - 170px);
+    height: calc(100dvh - 170px);
+    min-height: 360px;
+    max-height: 760px;
+  }
+
+  .camera-pose-hud {
+    top: 10px;
+    left: 10px;
+    right: 10px;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .hud-pill {
+    padding: 5px 10px;
+    font-size: 0.74rem;
+    gap: 6px;
+  }
+
+  .camera-angle-indicator {
+    bottom: 12px;
+    left: 12px;
+    padding: 8px 12px;
+  }
+
+  .angle-number {
+    font-size: 1.35rem;
+  }
+
+  .patient-app-mode .session-page-layout .dashboard-content,
+  .session-page-layout .dashboard-content {
+    padding: 12px 10px calc(92px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .patient-app-mode .session-page-layout.session-page-expanded .dashboard-content,
+  .session-page-layout.session-page-expanded .dashboard-content {
+    padding: 8px 8px calc(104px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .session-expand-fab {
+    right: 12px;
+    bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+    padding: 9px 14px;
+    font-size: 0.8rem;
+  }
+
+  .patient-app-mode.has-bottom-nav .session-expand-fab {
+    bottom: calc(78px + env(safe-area-inset-bottom, 0px));
+  }
+}
+
+@media (max-width: 360px) {
+  .camera-preview-frame {
+    height: clamp(260px, 44vh, 360px);
+    height: clamp(260px, 44dvh, 360px);
+  }
+
+  .session-page-layout.session-page-expanded .pose-camera-expanded .camera-preview-frame {
+    height: calc(100vh - 140px);
+    height: calc(100dvh - 140px);
+    min-height: 320px;
+  }
+
+  .session-expand-fab {
+    padding: 8px 12px;
+    font-size: 0.76rem;
+  }
+}
+
 /* Physio Table */
 .data-table-wrapper {
   overflow-x: auto;

@@ -577,7 +577,7 @@ const ProgressPage = ({ onNavigate }) => {
               <p>{errorHistory}</p>
               <Button variant="outline" size="sm" onClick={handleRetry}>Retry</Button>
             </div>
-          ) : !history || history.sessions.length === 0 ? (
+          ) : !history || !Array.isArray(history.sessions) || history.sessions.length === 0 ? (
             <div style={{ padding: '32px 0', textAlign: 'center', color: C.muted }}>
               {exerciseFilter !== 'All Exercises'
                 ? `No sessions found for "${exerciseFilter}". Try a different filter.`

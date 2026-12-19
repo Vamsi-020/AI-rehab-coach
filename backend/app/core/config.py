@@ -155,6 +155,9 @@ class Settings(BaseSettings):
         self.MONGODB_DB_NAME = self.MONGODB_DB_NAME.strip()
         env_name = self.ENVIRONMENT.strip().lower()
         if env_name == "production":
+            if "BACKEND_CORS_ORIGINS" not in self.model_fields_set:
+                # Single-origin deployment serves frontend & /api/* on the same HTTPS domain.
+                self.BACKEND_CORS_ORIGINS = []
             if "localhost" in self.MONGODB_URI or "127.0.0.1" in self.MONGODB_URI:
                 raise ValueError(
                     "Production environment cannot fall back to a localhost MongoDB URI. "

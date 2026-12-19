@@ -1,57 +1,63 @@
 # Production Deployment Guide — AI Rehabilitation Coach
 
-## 1. Required Production Environment Variables
+## 1. Unified Single-Service Architecture (Render + MongoDB Atlas)
 
-### Backend (`backend/.env` or hosting secret manager)
+The entire application deploys as **one Render Web Service** under **one HTTPS URL** (`https://<service>.onrender.com`):
+
+1. **Frontend (React 19 + Vite 8):** Built into static assets (`frontend/dist`) during the Docker build with `VITE_API_BASE_URL=/api/v1` (same-origin requests, no CORS overhead).
+2. **Backend (FastAPI + Uvicorn):** Serves `/api/health`, `/api/v1/*`, `/assets/*`, static files (`/favicon.svg`), and SPA fallback routing (`index.html`) from one process bound to `0.0.0.0:$PORT` with `--proxy-headers`.
+3. **Database (MongoDB Atlas — `ai_rehab_coach`):** External managed cluster connected over TLS with startup index initialization.
+
+---
+
+## 2. Required Production Environment Variables (Render Dashboard)
+
+Configure these on the single Render Web Service (`render.yaml`):
+
 - `ENVIRONMENT=production`
 - `DEBUG=False`
-- `HOST=0.0.0.0` (when running in containers or cloud services)
-- `PORT=8000`
-- `TRUST_PROXY_HEADERS=True` (only when behind Nginx / load balancer / cloud proxy)
-- `JWT_SECRET_KEY=<64-char random hex secret>` (must be >= 32 characters; startup fails fast on placeholder or short keys)
+- `HOST=0.0.0.0`
+- `PORT=8000` (Render injects runtime `$PORT` automatically)
+- `TRUST_PROXY_HEADERS=True`
+- `LOG_LEVEL=INFO`
+- `JWT_SECRET_KEY=<64-char random hex secret>` (`>= 32` characters; generate via `python -c "import secrets; print(secrets.token_hex(32))"`)
 - `ACCESS_TOKEN_EXPIRE_MINUTES=60`
-- `BACKEND_CORS_ORIGINS=["https://your-frontend-domain.com"]` (wildcard `*` is blocked in production)
-- `MONGODB_URI=mongodb+srv://<user>:<password>@<cluster>.mongodb.net/?retryWrites=true&w=majority` (`localhost` is blocked in production)
+- `BACKEND_CORS_ORIGINS=[]` (same-origin requests do not require cross-origin CORS; wildcard `*` and localhost are blocked in production)
+- `MONGODB_URI=mongodb+srv://<user>:<password>@<cluster>.mongodb.net/?retryWrites=true&w=majority` (`localhost` is rejected in production mode)
 - `MONGODB_DB_NAME=ai_rehab_coach`
 
-### Frontend (Vite build-time variables)
-- `VITE_API_BASE_URL=https://your-backend-domain.com/api/v1` (or `/api/v1` when using a same-origin reverse proxy like `frontend/nginx.conf`)
-- Optional air-gapped overrides:
-  - `VITE_MEDIAPIPE_WASM_URL` (defaults to pinned `@mediapipe/tasks-vision@1.0.1/wasm` CDN)
-  - `VITE_MEDIAPIPE_MODEL_URL` (defaults to official Google Storage `pose_landmarker_lite.task`)
+Optional frontend Vite build overrides (`frontend/.env.example`):
+- `VITE_API_BASE_URL=/api/v1`
+- `VITE_MEDIAPIPE_WASM_URL` / `VITE_MEDIAPIPE_MODEL_URL` (for self-hosted air-gapped assets)
 
 ---
 
-## 2. MongoDB Atlas Checklist
-1. Confirm network access allowlist includes your production server outbound IP(s) and TLS is active.
-2. Never delete or re-seed production collections arbitrarily; run read-only health verification first:
-   - `GET /api/health` -> `200 OK`
-   - `GET /api/v1/health/db` -> `"status": "connected"` (error internals are automatically redacted in production mode).
-3. Keep database credentials out of git (`.gitignore` excludes `.env`, `.env.*`, and `credentials.json`).
+## 3. Deploying on Render
 
----
+1. Confirm `cluster0.mosvewr.mongodb.net` (`ai_rehab_coach`) Network Access permits Render outbound IPs and TLS is enabled.
+2. Push repository `Vamsi-020/AI-rehab-coach` (`main`) with `render.yaml` and `backend/Dockerfile`.
+3. In Render: **New + → Blueprint** (or **Web Service**):
+   - Runtime: **Docker**
+   - Dockerfile Path: `./backend/Dockerfile`
+   - Docker Build Context Directory: `.`
+   - Health Check Path: `/api/health`
+4. Set secret environment variables (`MONGODB_URI`, `JWT_SECRET_KEY`) in Render Environment settings and trigger deploy.
+5. Verify the single deployed HTTPS domain (`https://<your-app>.onrender.com`):
+   - `GET https://<your-app>.onrender.com/` → React app HTML (`200 OK`)
+   - `GET https://<your-app>.onrender.com/api/health` → `{"status":"ok",...}` (`200 OK`)
+   - `GET https://<your-app>.onrender.com/api/v1/health/db` → `{"status":"connected",...}` (`200 OK`, internal diagnostics redacted in production)
 
-## 3. Manual Production Build & Startup Commands
-
-### Backend (uvicorn)
-```powershell
-.\backend\venv\Scripts\python.exe -m uvicorn backend.main:app --host 0.0.0.0 --port 8000 --proxy-headers
-```
-
-### Frontend (static dist build)
+### Local Single-Service Production Simulation
 ```powershell
 npm --prefix frontend run build
-npm --prefix frontend run preview
+.\backend\venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --proxy-headers
 ```
-
-### Docker Build Reference
-- Backend image (`backend/Dockerfile`): builds from repo root `docker build -f backend/Dockerfile -t ai-rehab-backend .`
-- Frontend image (`frontend/Dockerfile`): builds from repo root `docker build -f frontend/Dockerfile -t ai-rehab-frontend .`
+Then open `http://127.0.0.1:8000` in your browser to verify both the React frontend and `/api/*` endpoints from one origin.
 
 ---
 
-## 4. Browser & Clinical Feature Verification Checklist Before Launch
-1. Verify HTTPS origin serves webcam permissions cleanly (`Permissions-Policy: camera=(self), microphone=()`).
-2. Confirm MediaPipe WASM (`@mediapipe/tasks-vision@1.0.1`) and pose model load cleanly in production preview without `DEV DEBUG` overlays or `[REHAB DEBUG]` logs.
-3. Verify login routing for `admin`, `physiotherapist`/`therapist`, and `patient`.
-4. Confirm Shoulder Abduction, Shoulder External Rotation, AI Voice Guidance ON/OFF switch, session saving, and PDF downloads in Chrome/Edge over HTTPS.
+## 4. Go-Live Verification Checklist
+1. Confirm HTTPS serves `Permissions-Policy: camera=(self), microphone=(self), geolocation=()` and `Strict-Transport-Security`.
+2. Verify `shoulder-abduction-scapular` and `shoulder-external-rotation` are active (`is_active: true`) in MongoDB Atlas.
+3. Confirm MediaPipe WASM (`@mediapipe/tasks-vision@1.0.1`) and pose model load cleanly over HTTPS with zero `DEV DEBUG` overlays or `[REHAB DEBUG]` logs.
+4. Test `admin`, `physiotherapist`/`therapist`, and `patient` login, role routing, live webcam tracking, bilingual voice coaching, session persistence, and PDF downloads on the deployed HTTPS URL.

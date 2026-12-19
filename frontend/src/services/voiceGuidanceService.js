@@ -1,32 +1,38 @@
 /**
- * Live AI Voice Guidance Service (English).
+ * Bilingual AI Voice Guidance Engine (English & Telugu)
  *
- * Uses the browser Web Speech API (SpeechSynthesis) to provide smart,
- * event-driven verbal guidance for active rehabilitation exercises without
- * microphone access or external APIs.
+ * Uses the browser's built-in Web Speech API (window.speechSynthesis) so it stays
+ * completely free, offline-capable where supported, and decoupled from MediaPipe/camera.
  *
- * Key guarantees:
+ * Safety & Design guarantees:
  * - Default state is OFF.
- * - Switching OFF immediately cancels active speech and clears pending state.
- * - Never speaks on every camera frame (strict transitions + cooldowns).
- * - Gates exercise cues on camera state, tracking validity, and landmark confidence.
- * - Only speaks cues for active catalog exercises ('shoulder-abduction-scapular',
- *   'shoulder-external-rotation').
+ * - Never speaks Telugu text using an English or mismatched voice (falls back to
+ *   visual Telugu captions + optional concise English audio when Telugu voice is absent).
+ * - Strict priority ordering, per-cue cooldowns, hysteresis frame confirmation,
+ *   tracking-loss gating, speed warning detection, and non-overlapping utterance control.
  */
 
+import { getExerciseDefinition, isExerciseActive, MOVEMENT_STATES } from './exerciseDefinitions.js';
 import {
-  MOVEMENT_STATES,
-  getExerciseDefinition,
-  isExerciseActive,
-} from './exerciseDefinitions.js';
+  BILINGUAL_EXERCISE_CUES,
+  BILINGUAL_GENERAL_CUES,
+  SUPPORTED_COACH_LANGUAGES,
+  resolvePostureCueText,
+} from './bilingualCoachContent.js';
+
+export const VOICE_LANG_MODES = SUPPORTED_COACH_LANGUAGES;
 
 export const VOICE_PRIORITY = {
-  SET_COMPLETED: 1,
-  REP_COMPLETED: 2,
-  POSTURE: 3,
-  TRACKING: 4,
-  PHASE: 5,
-  SYSTEM: 6,
+  SAFETY: 0,
+  USER_COMMAND: 1,
+  SET_COMPLETED: 2,
+  REP_COMPLETED: 3,
+  POSTURE: 4,
+  TRACKING: 5,
+  PHASE: 6,
+  INSTRUCTION: 6,
+  SYSTEM: 7,
+  MOTIVATION: 8,
 };
 
 const DEFAULT_OPTIONS = {
@@ -37,11 +43,16 @@ const DEFAULT_OPTIONS = {
   postureConfirmFrames: 3,
   trackingLossConfirmFrames: 12,
   phaseConfirmFrames: 2,
+  holdConfirmFrames: 6,
+  speedConfirmFrames: 3,
+  maxAngularSpeedDegPerSec: 125,
   minConfidence: 0.5,
+  languageMode: 'en',
   lang: 'en-US',
   rate: 0.96,
   pitch: 1.0,
   volume: 1.0,
+  maxQueueSize: 2,
 };
 
 /**
@@ -83,9 +94,16 @@ export function selectEnglishVoice(voices) {
       const lang = String(voice.lang || '').toLowerCase();
       const name = String(voice.name || '').toLowerCase();
       let score = 0;
-      if (lang === 'en-us' || lang === 'en_us') score += 4;
+      if (lang === 'en-in' || lang === 'en_in') score += 4;
+      else if (lang === 'en-us' || lang === 'en_us') score += 4;
       else if (lang === 'en-gb' || lang === 'en_gb') score += 3;
-      if (name.includes('natural') || name.includes('neural') || name.includes('aria') || name.includes('samantha') || name.includes('google us')) {
+      if (
+        name.includes('natural') ||
+        name.includes('neural') ||
+        name.includes('aria') ||
+        name.includes('samantha') ||
+        name.includes('google us')
+      ) {
         score += 5;
       }
       if (voice.localService) score += 2;
@@ -98,14 +116,117 @@ export function selectEnglishVoice(voices) {
 }
 
 /**
- * Extract structured English voice cues for an active exercise slug.
- * Returns null for unsupported or temporarily inactive exercises.
+ * Select a genuine Telugu SpeechSynthesisVoice if present on the user's device.
+ * Returns null if no Telugu voice is installed (never substitutes an English voice).
  *
- * @param {string|null|undefined} exerciseSlug
+ * @param {Array} voices
  * @returns {object|null}
  */
-export function getVoiceCuesForExercise(exerciseSlug) {
+export function selectTeluguVoice(voices) {
+  if (!Array.isArray(voices) || voices.length === 0) return null;
+
+  const teluguVoices = voices.filter((v) => {
+    if (!v) return false;
+    const lang = String(v.lang || '').toLowerCase();
+    const name = String(v.name || '').toLowerCase();
+    return lang.startsWith('te') || name.includes('telugu');
+  });
+  if (teluguVoices.length === 0) return null;
+
+  const scored = teluguVoices
+    .map((voice) => {
+      const lang = String(voice.lang || '').toLowerCase();
+      const name = String(voice.name || '').toLowerCase();
+      let score = 0;
+      if (lang === 'te-in' || lang === 'te_in') score += 4;
+      if (name.includes('natural') || name.includes('neural') || name.includes('google')) score += 4;
+      if (voice.localService) score += 2;
+      if (voice.default) score += 1;
+      return { voice, score };
+    })
+    .sort((a, b) => b.score - a.score);
+
+  return scored[0].voice;
+}
+
+/**
+ * Select a matching voice strictly for the requested language ('en' or 'te').
+ * Never returns an English voice when Telugu is requested.
+ */
+export function selectVoiceForLanguage(voices, targetLang = 'en') {
+  const normalizedLang = targetLang === 'te' ? 'te' : 'en';
+  if (normalizedLang === 'te') {
+    const voice = selectTeluguVoice(voices);
+    return {
+      voice,
+      available: Boolean(voice),
+      langTag: voice?.lang || 'te-IN',
+      requestedLang: 'te',
+    };
+  }
+
+  const voice = selectEnglishVoice(voices);
+  return {
+    voice,
+    available: Boolean(voice),
+    langTag: voice?.lang || 'en-US',
+    requestedLang: 'en',
+  };
+}
+
+/**
+ * Inspect device voice availability across English and Telugu.
+ */
+export function getVoiceAvailability(runtime = null) {
+  const target =
+    runtime || (typeof window !== 'undefined' ? window : typeof globalThis !== 'undefined' ? globalThis : null);
+  const supported = isSpeechSynthesisSupported(target);
+  if (!supported || !target?.speechSynthesis || typeof target.speechSynthesis.getVoices !== 'function') {
+    return {
+      supported,
+      voicesCount: 0,
+      enAvailable: false,
+      teAvailable: false,
+      englishVoice: null,
+      teluguVoice: null,
+    };
+  }
+
+  let voices = [];
+  try {
+    voices = target.speechSynthesis.getVoices() || [];
+  } catch {
+    voices = [];
+  }
+
+  const englishVoice = selectEnglishVoice(voices);
+  const teluguVoice = selectTeluguVoice(voices);
+
+  return {
+    supported: true,
+    voicesCount: voices.length,
+    enAvailable: Boolean(englishVoice),
+    teAvailable: Boolean(teluguVoice),
+    englishVoice,
+    teluguVoice,
+  };
+}
+
+/**
+ * Extract structured voice cues for an active exercise slug in English or Telugu.
+ * Preserves Phase 12 default English cue strings when lang is 'en'.
+ *
+ * @param {string|null|undefined} exerciseSlug
+ * @param {'en'|'te'} [lang='en']
+ * @returns {object|null}
+ */
+export function getVoiceCuesForExercise(exerciseSlug, lang = 'en') {
   if (!exerciseSlug || !isExerciseActive(exerciseSlug)) return null;
+  const resolvedLang = lang === 'te' ? 'te' : 'en';
+  const bilingual = BILINGUAL_EXERCISE_CUES[exerciseSlug];
+  if (bilingual && bilingual[resolvedLang]) {
+    return bilingual[resolvedLang];
+  }
   const def = getExerciseDefinition(exerciseSlug);
   if (!def || !def.voiceCues) return null;
   return def.voiceCues;
@@ -113,7 +234,7 @@ export function getVoiceCuesForExercise(exerciseSlug) {
 
 /**
  * VoiceGuidanceEngine
- * Converts exercise telemetry snapshots into non-spammy spoken cues.
+ * Converts exercise telemetry snapshots & conversational replies into non-spammy spoken cues.
  */
 export class VoiceGuidanceEngine {
   /**
@@ -126,7 +247,14 @@ export class VoiceGuidanceEngine {
       options.runtime ||
       (typeof window !== 'undefined' ? window : typeof globalThis !== 'undefined' ? globalThis : null);
     this.exerciseSlug = exerciseSlug || null;
-    this.cues = getVoiceCuesForExercise(this.exerciseSlug);
+
+    const initialMode =
+      options.languageMode === 'te' || options.languageMode === 'auto' ? options.languageMode : 'en';
+    this.languageMode = initialMode;
+    this.resolvedLanguage = initialMode === 'te' ? 'te' : 'en';
+
+    this.cues = getVoiceCuesForExercise(this.exerciseSlug, this.resolvedLanguage);
+    this.englishCues = getVoiceCuesForExercise(this.exerciseSlug, 'en');
     this.enabled = false;
     this.supported = isSpeechSynthesisSupported(this.runtime);
 
@@ -136,24 +264,37 @@ export class VoiceGuidanceEngine {
     this.lastSpokenAt = 0;
     this.lastCueTimestamps = new Map();
     this.lastSpokenMessage = null;
+    this.lastInstructionCue = null;
     this.cachedVoice = null;
+    this.englishVoice = null;
+    this.teluguVoice = null;
+    this.speechQueue = [];
 
     // Event deduplication & confirmation state
     this.lastMovementState = null;
     this.stablePhaseCandidate = null;
     this.stablePhaseFrames = 0;
+    this.targetHoldFrames = 0;
+    this.hasAnnouncedHoldInCycle = false;
     this.hasReachedTargetInCycle = false;
 
     this.postureAlertFrames = 0;
     this.postureAlertIndex = 0;
     this.lowConfidenceFrames = 0;
+    this.fastSpeedFrames = 0;
+    this.prevValidAngle = null;
+    this.prevValidAngleAt = null;
     this.hasCompletedRepSpeechKey = null;
     this.hasAnnouncedSetKeys = new Set();
+    this.hasWarnedTeluguUnavailable = false;
     this._safetyTimer = null;
 
     // Optional listeners for UI diagnostics / testing
     this.onSpeechStart = typeof options.onSpeechStart === 'function' ? options.onSpeechStart : null;
     this.onSpeechEnd = typeof options.onSpeechEnd === 'function' ? options.onSpeechEnd : null;
+    this.onCaption = typeof options.onCaption === 'function' ? options.onCaption : null;
+    this.onAvailabilityChange =
+      typeof options.onAvailabilityChange === 'function' ? options.onAvailabilityChange : null;
 
     this._handleVoicesChanged = () => {
       this._refreshVoice();
@@ -174,18 +315,78 @@ export class VoiceGuidanceEngine {
     }
   }
 
+  getAvailability() {
+    return getVoiceAvailability(this.runtime);
+  }
+
   _refreshVoice() {
     const synth = this._getSynth();
     if (!synth || typeof synth.getVoices !== 'function') return;
     try {
-      const voices = synth.getVoices();
-      const selected = selectEnglishVoice(voices);
-      if (selected) {
-        this.cachedVoice = selected;
+      const voices = synth.getVoices() || [];
+      this.englishVoice = selectEnglishVoice(voices);
+      this.teluguVoice = selectTeluguVoice(voices);
+
+      if (this.resolvedLanguage === 'te') {
+        this.cachedVoice = this.teluguVoice || null;
+      } else {
+        this.cachedVoice = this.englishVoice || null;
       }
+
+      this.onAvailabilityChange?.(this.getAvailability());
     } catch {
       // Ignore voice enumeration errors in restricted environments
     }
+  }
+
+  /**
+   * Update spoken speed multiplier safely within [0.7, 1.4].
+   */
+  setRate(nextRate) {
+    const parsed = Number(nextRate);
+    if (!Number.isFinite(parsed)) return this.options.rate;
+    this.options.rate = Math.min(1.4, Math.max(0.7, parsed));
+    return this.options.rate;
+  }
+
+  /**
+   * Update spoken volume within [0, 1].
+   */
+  setVolume(nextVolume) {
+    const parsed = Number(nextVolume);
+    if (!Number.isFinite(parsed)) return this.options.volume;
+    this.options.volume = Math.min(1, Math.max(0, parsed));
+    return this.options.volume;
+  }
+
+  /**
+   * Set coaching language mode: 'en' | 'te' | 'auto'.
+   */
+  setLanguageMode(nextMode) {
+    const validMode =
+      nextMode === 'te' || nextMode === 'auto' || nextMode === 'en' ? nextMode : 'en';
+    this.languageMode = validMode;
+    if (validMode === 'te') {
+      this.resolvedLanguage = 'te';
+    } else if (validMode === 'en') {
+      this.resolvedLanguage = 'en';
+    }
+    this.cues = getVoiceCuesForExercise(this.exerciseSlug, this.resolvedLanguage);
+    this._refreshVoice();
+    return this.resolvedLanguage;
+  }
+
+  /**
+   * Called in 'auto' mode when speech recognition detects a spoken language.
+   */
+  setDetectedLanguage(lang) {
+    const target = lang === 'te' ? 'te' : 'en';
+    if (this.languageMode === 'auto') {
+      this.resolvedLanguage = target;
+      this.cues = getVoiceCuesForExercise(this.exerciseSlug, this.resolvedLanguage);
+      this._refreshVoice();
+    }
+    return this.resolvedLanguage;
   }
 
   /**
@@ -207,17 +408,19 @@ export class VoiceGuidanceEngine {
       return false;
     }
 
-    // Switched ON cleanly reset transient streaks so stale frames aren't spoken
     this.resetFrameStreaks();
     this._refreshVoice();
 
     const announceOnEnable = opts.announceOnEnable !== false;
     if (announceOnEnable && this.supported && this.cues?.enabled) {
+      const enFallback = this.englishCues?.enabled || BILINGUAL_GENERAL_CUES.en.voiceEnabled;
       this.speakCue(this.cues.enabled, VOICE_PRIORITY.SYSTEM, {
         now: opts.now ?? Date.now(),
         key: 'system:enabled',
         cooldownMs: 0,
         interrupt: true,
+        lang: this.resolvedLanguage,
+        englishFallback: enFallback,
       });
     }
 
@@ -225,13 +428,14 @@ export class VoiceGuidanceEngine {
   }
 
   /**
-   * Immediately stop active speech and cancel any browser speech queue.
+   * Immediately stop active speech and cancel any browser + internal speech queue.
    */
   stop() {
     if (this._safetyTimer) {
       clearTimeout(this._safetyTimer);
       this._safetyTimer = null;
     }
+    this.speechQueue = [];
     this.isSpeakingFlag = false;
     this.activePriority = null;
     const synth = this._getSynth();
@@ -252,9 +456,14 @@ export class VoiceGuidanceEngine {
     this.lastMovementState = null;
     this.stablePhaseCandidate = null;
     this.stablePhaseFrames = 0;
+    this.targetHoldFrames = 0;
+    this.hasAnnouncedHoldInCycle = false;
     this.hasReachedTargetInCycle = false;
     this.postureAlertFrames = 0;
     this.lowConfidenceFrames = 0;
+    this.fastSpeedFrames = 0;
+    this.prevValidAngle = null;
+    this.prevValidAngleAt = null;
   }
 
   /**
@@ -277,18 +486,113 @@ export class VoiceGuidanceEngine {
     }
   }
 
+  _resolveUtterancePayload(cleanText, meta = {}) {
+    const requestedLang = meta.lang === 'te' || meta.lang === 'en' ? meta.lang : this.resolvedLanguage;
+
+    if (requestedLang !== 'te') {
+      return {
+        displayText: cleanText,
+        spokenText: cleanText,
+        utteranceLang: this.englishVoice?.lang || this.options.lang || 'en-US',
+        voice: this.englishVoice,
+        fallbackUsed: false,
+        lang: 'en',
+      };
+    }
+
+    // Strict protection: Never feed Telugu text to a non-Telugu voice.
+    if (this.teluguVoice) {
+      return {
+        displayText: cleanText,
+        spokenText: cleanText,
+        utteranceLang: this.teluguVoice.lang || 'te-IN',
+        voice: this.teluguVoice,
+        fallbackUsed: false,
+        lang: 'te',
+      };
+    }
+
+    // Telugu voice missing on this device: emit Telugu caption visually,
+    // and only speak an English fallback phrase if provided cleanly.
+    let englishFallback = typeof meta.englishFallback === 'string' ? meta.englishFallback.trim() : '';
+    if (!englishFallback && !this.hasWarnedTeluguUnavailable) {
+      this.hasWarnedTeluguUnavailable = true;
+      englishFallback = BILINGUAL_GENERAL_CUES.en.teluguVoiceUnavailableAudio;
+    }
+
+    return {
+      displayText: cleanText,
+      spokenText: englishFallback || null,
+      utteranceLang: this.englishVoice?.lang || this.options.lang || 'en-US',
+      voice: this.englishVoice,
+      fallbackUsed: true,
+      lang: 'te',
+    };
+  }
+
+  _enqueue(item) {
+    if (!item || typeof item.text !== 'string') return;
+    this.speechQueue = this.speechQueue.filter((q) => q.meta?.key !== item.meta?.key);
+    this.speechQueue.push(item);
+    this.speechQueue.sort((a, b) => a.priority - b.priority);
+    if (this.speechQueue.length > this.options.maxQueueSize) {
+      this.speechQueue.length = this.options.maxQueueSize;
+    }
+  }
+
+  _flushQueue() {
+    if (!this.enabled || this.isSpeakingFlag || this.speechQueue.length === 0) return;
+    const nextItem = this.speechQueue.shift();
+    if (!nextItem) return;
+    this.speakCue(nextItem.text, nextItem.priority, {
+      ...nextItem.meta,
+      fromQueue: true,
+      now: Date.now(),
+    });
+  }
+
   /**
-   * Attempt to speak a single phrase respecting cooldowns and active priority.
+   * Attempt to speak a single phrase respecting cooldowns, language safety, and active priority.
    *
    * @param {string} text
    * @param {number} priority
-   * @param {{ key?: string, cooldownMs?: number, interrupt?: boolean, now?: number }} [meta]
-   * @returns {boolean} True if speech was initiated
+   * @param {{ key?: string, cooldownMs?: number, interrupt?: boolean, now?: number, lang?: 'en'|'te', englishFallback?: string, queueIfBusy?: boolean, rememberAsInstruction?: boolean }} [meta]
+   * @returns {boolean} True if speech was initiated (or visual Telugu caption + fallback handled)
    */
   speakCue(text, priority, meta = {}) {
-    if (!this.enabled || !this.supported || !this.cues) return false;
     const cleanText = typeof text === 'string' ? text.trim() : '';
     if (!cleanText) return false;
+
+    const payload = this._resolveUtterancePayload(cleanText, meta);
+
+    // Always surface caption to UI callback if enabled (or even for safety notices)
+    if (this.enabled) {
+      this.onCaption?.({
+        text: payload.displayText,
+        spokenText: payload.spokenText,
+        lang: payload.lang,
+        fallback: payload.fallbackUsed,
+        fallbackReason: payload.fallbackUsed ? 'telugu_voice_unavailable' : null,
+        priority,
+      });
+    }
+
+    if (meta.rememberAsInstruction !== false && priority <= VOICE_PRIORITY.INSTRUCTION) {
+      this.lastInstructionCue = {
+        text: payload.displayText,
+        englishFallback: meta.englishFallback || null,
+        lang: payload.lang,
+      };
+    }
+
+    if (!this.enabled || !this.supported || (!this.cues && !meta.allowWithoutExercise)) {
+      return false;
+    }
+
+    // If Telugu voice is absent and there is no English fallback to speak, do not call synth.speak
+    if (!payload.spokenText) {
+      return false;
+    }
 
     const now = typeof meta.now === 'number' ? meta.now : Date.now();
     const key = meta.key || cleanText;
@@ -303,8 +607,8 @@ export class VoiceGuidanceEngine {
       }
     }
 
-    // Global speech spacing check (allow urgent interrupts only for Set Completed / explicit interrupt)
-    if (!interrupt && this.lastSpokenAt > 0) {
+    // Global speech spacing check (allow interrupts / queue flush / urgent priorities)
+    if (!interrupt && !meta.fromQueue && this.lastSpokenAt > 0) {
       if (now - this.lastSpokenAt < this.options.globalCooldownMs) {
         return false;
       }
@@ -319,6 +623,9 @@ export class VoiceGuidanceEngine {
       const canPreempt =
         interrupt || (this.activePriority !== null && priority < this.activePriority);
       if (!canPreempt) {
+        if (meta.queueIfBusy && priority <= VOICE_PRIORITY.POSTURE) {
+          this._enqueue({ text: cleanText, priority, meta });
+        }
         return false;
       }
       try {
@@ -328,13 +635,13 @@ export class VoiceGuidanceEngine {
       }
     }
 
-    const utterance = new Utterance(cleanText);
-    utterance.lang = this.options.lang;
+    const utterance = new Utterance(payload.spokenText);
+    utterance.lang = payload.utteranceLang;
     utterance.rate = this.options.rate;
     utterance.pitch = this.options.pitch;
     utterance.volume = this.options.volume;
-    if (this.cachedVoice) {
-      utterance.voice = this.cachedVoice;
+    if (payload.voice) {
+      utterance.voice = payload.voice;
     }
 
     let startedEmitted = false;
@@ -343,7 +650,7 @@ export class VoiceGuidanceEngine {
         startedEmitted = true;
         this.isSpeakingFlag = true;
         this.activePriority = priority;
-        this.onSpeechStart?.(cleanText, priority);
+        this.onSpeechStart?.(payload.displayText, priority, payload);
       }
     };
 
@@ -355,6 +662,7 @@ export class VoiceGuidanceEngine {
       this.isSpeakingFlag = false;
       this.activePriority = null;
       this.onSpeechEnd?.();
+      this._flushQueue();
     };
 
     utterance.onstart = emitStart;
@@ -363,7 +671,7 @@ export class VoiceGuidanceEngine {
 
     this.lastSpokenAt = now;
     this.lastCueTimestamps.set(key, now);
-    this.lastSpokenMessage = cleanText;
+    this.lastSpokenMessage = payload.displayText;
     this.isSpeakingFlag = true;
     this.activePriority = priority;
 
@@ -384,37 +692,117 @@ export class VoiceGuidanceEngine {
   }
 
   /**
-   * Announce set completion once per finished set.
-   *
-   * @param {number} completedSetNumber
-   * @param {{ now?: number }} [meta]
-   * @returns {boolean}
+   * Speak an urgent pain/safety alert (interrupts current speech immediately).
    */
-  announceSetCompleted(completedSetNumber, meta = {}) {
-    if (!this.enabled || !this.cues?.setCompleted) return false;
-    const setKey = `set:${completedSetNumber}`;
-    if (this.hasAnnouncedSetKeys.has(setKey)) return false;
-    this.hasAnnouncedSetKeys.add(setKey);
-    return this.speakCue(this.cues.setCompleted, VOICE_PRIORITY.SET_COMPLETED, {
-      key: `setCompleted:${completedSetNumber}`,
+  speakSafetyAlert(text, meta = {}) {
+    const lang = meta.lang || this.resolvedLanguage;
+    const fallback = meta.englishFallback || BILINGUAL_GENERAL_CUES.en.painPause;
+    return this.speakCue(text, VOICE_PRIORITY.SAFETY, {
+      key: meta.key || 'safety:alert',
       cooldownMs: 0,
       interrupt: true,
-      now: meta.now,
+      allowWithoutExercise: true,
+      lang,
+      englishFallback: fallback,
+      ...meta,
     });
   }
 
   /**
-   * Evaluate live exercise frame data and trigger smart voice cues only on meaningful events.
+   * Speak a conversational / command acknowledgment response immediately.
+   */
+  speakCommandResponse(text, meta = {}) {
+    const lang = meta.lang || this.resolvedLanguage;
+    return this.speakCue(text, VOICE_PRIORITY.USER_COMMAND, {
+      key: meta.key || `cmd:${text.slice(0, 32)}`,
+      cooldownMs: 0,
+      interrupt: true,
+      allowWithoutExercise: true,
+      lang,
+      ...meta,
+    });
+  }
+
+  /**
+   * Repeat the most recent spoken exercise instruction or initial preparation cue.
+   */
+  repeatLastInstruction(now = Date.now()) {
+    const lang = this.resolvedLanguage;
+    if (this.lastInstructionCue?.text) {
+      const text =
+        this.lastInstructionCue.lang === lang
+          ? this.lastInstructionCue.text
+          : this.cues?.prepare || this.cues?.moving || this.lastInstructionCue.text;
+      const enFallback =
+        this.lastInstructionCue.englishFallback ||
+        this.englishCues?.prepare ||
+        this.englishCues?.moving ||
+        BILINGUAL_GENERAL_CUES.en.voiceEnabled;
+      return this.speakCue(text, VOICE_PRIORITY.USER_COMMAND, {
+        key: `repeat:${now}`,
+        cooldownMs: 0,
+        interrupt: true,
+        lang,
+        englishFallback: enFallback,
+        now,
+      });
+    }
+
+    const fallbackCue = this.cues?.prepare || this.cues?.moving;
+    if (!fallbackCue) return false;
+    return this.speakCue(fallbackCue, VOICE_PRIORITY.USER_COMMAND, {
+      key: `repeat:${now}`,
+      cooldownMs: 0,
+      interrupt: true,
+      lang,
+      englishFallback: this.englishCues?.prepare || this.englishCues?.moving,
+      now,
+    });
+  }
+
+  /**
+   * Explicitly announce completion of a set (used on set advancement).
+   */
+  announceSetCompleted(completedSetNumber, meta = {}) {
+    if (!this.cues?.setCompleted) return false;
+    const setKey = `set:${completedSetNumber}`;
+    if (this.hasAnnouncedSetKeys.has(setKey)) return false;
+
+    const spoke = this.speakCue(this.cues.setCompleted, VOICE_PRIORITY.SET_COMPLETED, {
+      key: setKey,
+      cooldownMs: 0,
+      interrupt: true,
+      lang: this.resolvedLanguage,
+      englishFallback: this.englishCues?.setCompleted || 'Set completed. Take a short rest.',
+      now: meta.now ?? Date.now(),
+    });
+    if (spoke) {
+      this.hasAnnouncedSetKeys.add(setKey);
+    }
+    return spoke;
+  }
+
+  /**
+   * Announce full routine completion.
+   */
+  announceRoutineCompleted(meta = {}) {
+    if (!this.cues?.routineCompleted) return false;
+    return this.speakCue(this.cues.routineCompleted, VOICE_PRIORITY.SET_COMPLETED, {
+      key: 'routine:completed',
+      cooldownMs: 0,
+      interrupt: true,
+      lang: this.resolvedLanguage,
+      englishFallback: this.englishCues?.routineCompleted || 'Exercise completed. Great session today.',
+      now: meta.now ?? Date.now(),
+    });
+  }
+
+  /**
+   * Process one pose-analysis frame and trigger at most one appropriate voice cue.
+   * Safe against low-confidence/invalid tracking and duplicate frame spam.
    *
    * @param {object} frame
-   * @param {boolean} [frame.isPaused]
-   * @param {string} [frame.cameraStatus]
-   * @param {boolean} [frame.isTracking]
-   * @param {object|null} [frame.analysis]
-   * @param {object|null} [frame.repData]
-   * @param {number} [frame.currentSet=1]
-   * @param {number} [frame.now]
-   * @returns {string|null} Phrase spoken, or null if silent
+   * @returns {string|null} Cue text spoken (if any)
    */
   processFrame(frame = {}) {
     if (!this.enabled || !this.supported || !this.cues) return null;
@@ -448,6 +836,10 @@ export class VoiceGuidanceEngine {
     if (hasLowConfidence) {
       this.postureAlertFrames = 0;
       this.stablePhaseFrames = 0;
+      this.targetHoldFrames = 0;
+      this.fastSpeedFrames = 0;
+      this.prevValidAngle = null;
+      this.prevValidAngleAt = null;
       this.lowConfidenceFrames += 1;
 
       if (
@@ -457,6 +849,8 @@ export class VoiceGuidanceEngine {
         const spoke = this.speakCue(this.cues.lowConfidence, VOICE_PRIORITY.TRACKING, {
           key: 'tracking:lowConfidence',
           cooldownMs: this.options.trackingCooldownMs,
+          lang: this.resolvedLanguage,
+          englishFallback: this.englishCues?.lowConfidence,
           now,
         });
         if (spoke) return this.cues.lowConfidence;
@@ -473,6 +867,7 @@ export class VoiceGuidanceEngine {
         if (!this.hasAnnouncedSetKeys.has(setKey)) {
           this.hasCompletedRepSpeechKey = `${currentSet}:${repData.rep_count}`;
           this.hasReachedTargetInCycle = false;
+          this.hasAnnouncedHoldInCycle = false;
           const spokeSet = this.announceSetCompleted(currentSet, { now });
           if (spokeSet) return this.cues.setCompleted;
         }
@@ -482,10 +877,13 @@ export class VoiceGuidanceEngine {
       if (this.hasCompletedRepSpeechKey !== repKey && this.cues.repCompleted) {
         this.hasCompletedRepSpeechKey = repKey;
         this.hasReachedTargetInCycle = false;
+        this.hasAnnouncedHoldInCycle = false;
         const spoke = this.speakCue(this.cues.repCompleted, VOICE_PRIORITY.REP_COMPLETED, {
           key: `rep:${repKey}`,
           cooldownMs: 0,
           interrupt: true,
+          lang: this.resolvedLanguage,
+          englishFallback: this.englishCues?.repCompleted,
           now,
         });
         if (spoke) return this.cues.repCompleted;
@@ -497,17 +895,27 @@ export class VoiceGuidanceEngine {
       this.postureAlertFrames += 1;
       if (this.postureAlertFrames >= this.options.postureConfirmFrames) {
         const postureList = Array.isArray(this.cues.posture) ? this.cues.posture : [];
+        const fallbackList = Array.isArray(this.englishCues?.posture) ? this.englishCues.posture : [];
         if (postureList.length > 0) {
-          const phrase = postureList[this.postureAlertIndex % postureList.length];
-          const spoke = this.speakCue(phrase, VOICE_PRIORITY.POSTURE, {
+          const idx = this.postureAlertIndex % postureList.length;
+          const resolvedCue =
+            this.resolvedLanguage === 'te'
+              ? resolvePostureCueText(analysis.postureAlert, this.exerciseSlug, 'te') || postureList[idx]
+              : postureList[idx];
+          const enFallback =
+            resolvePostureCueText(analysis.postureAlert, this.exerciseSlug, 'en') || fallbackList[idx] || postureList[idx];
+
+          const spoke = this.speakCue(resolvedCue, VOICE_PRIORITY.POSTURE, {
             key: `posture:${this.exerciseSlug}`,
             cooldownMs: this.options.postureCooldownMs,
+            lang: this.resolvedLanguage,
+            englishFallback: enFallback,
             now,
           });
           if (spoke) {
             this.postureAlertIndex += 1;
             this.postureAlertFrames = 0;
-            return phrase;
+            return resolvedCue;
           }
         }
       }
@@ -515,12 +923,71 @@ export class VoiceGuidanceEngine {
       this.postureAlertFrames = 0;
     }
 
-    // 4. Meaningful movement phase transitions
+    // 4. Excess movement speed guard (measured angular velocity over real timestamps)
+    const currentAngle = typeof analysis.angle === 'number' ? analysis.angle : null;
+    if (currentAngle !== null && this.prevValidAngle !== null && this.prevValidAngleAt !== null) {
+      const dtSec = (now - this.prevValidAngleAt) / 1000;
+      if (dtSec >= 0.04 && dtSec <= 0.6) {
+        const angularSpeed = Math.abs(currentAngle - this.prevValidAngle) / dtSec;
+        if (angularSpeed > this.options.maxAngularSpeedDegPerSec) {
+          this.fastSpeedFrames += 1;
+          if (this.fastSpeedFrames >= this.options.speedConfirmFrames && this.cues.speedWarning) {
+            const spokeSpeed = this.speakCue(this.cues.speedWarning, VOICE_PRIORITY.POSTURE, {
+              key: `speed:${this.exerciseSlug}`,
+              cooldownMs: this.options.postureCooldownMs,
+              lang: this.resolvedLanguage,
+              englishFallback: this.englishCues?.speedWarning,
+              now,
+            });
+            if (spokeSpeed) {
+              this.fastSpeedFrames = 0;
+              this.prevValidAngle = currentAngle;
+              this.prevValidAngleAt = now;
+              return this.cues.speedWarning;
+            }
+          }
+        } else {
+          this.fastSpeedFrames = 0;
+        }
+      } else {
+        this.fastSpeedFrames = 0;
+      }
+    }
+    if (currentAngle !== null) {
+      this.prevValidAngle = currentAngle;
+      this.prevValidAngleAt = now;
+    }
+
+    // 5. Meaningful movement phase transitions
     const state = analysis.state;
     if (state === MOVEMENT_STATES.TARGET) {
       this.hasReachedTargetInCycle = true;
-    } else if (state === MOVEMENT_STATES.START) {
-      this.hasReachedTargetInCycle = false;
+      this.targetHoldFrames += 1;
+    } else {
+      this.targetHoldFrames = 0;
+      if (state === MOVEMENT_STATES.START) {
+        this.hasReachedTargetInCycle = false;
+        this.hasAnnouncedHoldInCycle = false;
+      }
+    }
+
+    if (
+      state === MOVEMENT_STATES.TARGET &&
+      !this.hasAnnouncedHoldInCycle &&
+      this.targetHoldFrames >= this.options.holdConfirmFrames &&
+      this.cues.target
+    ) {
+      const spokeTarget = this.speakCue(this.cues.target, VOICE_PRIORITY.PHASE, {
+        key: `phase:target:${this.exerciseSlug}`,
+        cooldownMs: this.options.phaseCooldownMs,
+        lang: this.resolvedLanguage,
+        englishFallback: this.englishCues?.target,
+        now,
+      });
+      if (spokeTarget) {
+        this.hasAnnouncedHoldInCycle = true;
+        return this.cues.target;
+      }
     }
 
     if (state !== this.lastMovementState) {
@@ -541,6 +1008,8 @@ export class VoiceGuidanceEngine {
           const spoke = this.speakCue(this.cues.moving, VOICE_PRIORITY.PHASE, {
             key: `phase:moving:${this.exerciseSlug}`,
             cooldownMs: this.options.phaseCooldownMs,
+            lang: this.resolvedLanguage,
+            englishFallback: this.englishCues?.moving,
             now,
           });
           if (spoke) return this.cues.moving;
@@ -554,6 +1023,8 @@ export class VoiceGuidanceEngine {
           const spoke = this.speakCue(this.cues.returning, VOICE_PRIORITY.PHASE, {
             key: `phase:returning:${this.exerciseSlug}`,
             cooldownMs: this.options.phaseCooldownMs,
+            lang: this.resolvedLanguage,
+            englishFallback: this.englishCues?.returning,
             now,
           });
           if (spoke) return this.cues.returning;

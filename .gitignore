@@ -126,3 +126,6 @@ logs/
 **/logs/
 *.sqlite3
 *.db
+
+# --- Local Backup Archives ---
+AI_Rehab_Coach_Complete_Project.zip

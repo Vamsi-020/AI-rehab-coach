@@ -8,6 +8,10 @@ import {
   SparklesIcon,
   VolumeOnIcon,
   VolumeOffIcon,
+  MicIcon,
+  MicOffIcon,
+  MaximizeIcon,
+  MinimizeIcon,
 } from '../components/common/Icons';
 import Button from '../components/common/Button';
 import Card from '../components/common/Card';
@@ -19,8 +23,20 @@ import { createSessionController, SESSION_STATES } from '../services/sessionCont
 import { resolveSessionConfig } from '../services/exerciseDefinitions';
 import {
   createVoiceGuidanceEngine,
+  getVoiceAvailability,
   isSpeechSynthesisSupported,
 } from '../services/voiceGuidanceService';
+import {
+  BILINGUAL_GENERAL_CUES,
+  BILINGUAL_EXERCISE_CUES,
+  buildConversationalResponse,
+} from '../services/bilingualCoachContent';
+import {
+  VOICE_COMMANDS,
+  RECOGNITION_STATUS,
+  createVoiceCommandListener,
+  isSpeechRecognitionSupported,
+} from '../services/speechRecognitionService';
 
 export { resolveSessionConfig };
 
@@ -99,18 +115,40 @@ const ActiveExerciseSession = ({ config, onNavigate, isAuthenticated }) => {
   const [selectedSide, setSelectedSide] = useState(initialSide);
 
   const controllerRef = useRef(null);
+  const layoutRef = useRef(null);
   const voiceEngineRef = useRef(null);
+  const listenerRef = useRef(null);
   const timerIntervalRef = useRef(null);
   const completedSetRepsRef = useRef(0);
   const advancingSetRef = useRef(false);
   const cameraStatusRef = useRef('starting');
   const isPausedRef = useRef(false);
+  const safetyPauseReasonRef = useRef(null);
+  const currentSetRef = useRef(1);
+  const currentRepsRef = useRef(0);
+  const coachLangModeRef = useRef('auto');
+  const latestPostureAlertRef = useRef(null);
+  const prescriptionInstructionsRef = useRef('');
 
   const [sessionTime, setSessionTime] = useState('00:00');
+  const [isScreenExpanded, setIsScreenExpanded] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
+  const [safetyPauseReason, setSafetyPauseReason] = useState(null); // null | 'pain'
   const [voiceEnabled, setVoiceEnabled] = useState(false); // Default OFF
   const [voiceSupported] = useState(() => isSpeechSynthesisSupported());
+  const [voiceAvailability, setVoiceAvailability] = useState(() => getVoiceAvailability());
+  const [coachLanguageMode, setCoachLanguageMode] = useState('auto'); // 'en' | 'te' | 'auto'
+  const [voiceRate, setVoiceRate] = useState(0.96);
+  const [voiceVolume, setVoiceVolume] = useState(1.0);
   const [isSpeaking, setIsSpeaking] = useState(false);
+  const [speechRecSupported] = useState(() => isSpeechRecognitionSupported());
+  const [micEnabled, setMicEnabled] = useState(false);
+  const [recognitionStatus, setRecognitionStatus] = useState(() =>
+    isSpeechRecognitionSupported() ? RECOGNITION_STATUS.IDLE : RECOGNITION_STATUS.UNSUPPORTED
+  );
+  const [recognitionError, setRecognitionError] = useState(null);
+  const [lastCaption, setLastCaption] = useState(null);
+  const [lastHeardTranscript, setLastHeardTranscript] = useState('');
   const [currentSet, setCurrentSet] = useState(1);
   const [currentRepsInSet, setCurrentRepsInSet] = useState(0);
   const [totalRepsCompleted, setTotalRepsCompleted] = useState(0);
@@ -132,9 +170,42 @@ const ActiveExerciseSession = ({ config, onNavigate, isAuthenticated }) => {
   }, [isPaused]);
 
   useEffect(() => {
+    safetyPauseReasonRef.current = safetyPauseReason;
+  }, [safetyPauseReason]);
+
+  useEffect(() => {
+    currentSetRef.current = currentSet;
+  }, [currentSet]);
+
+  useEffect(() => {
+    currentRepsRef.current = currentRepsInSet;
+  }, [currentRepsInSet]);
+
+  useEffect(() => {
+    coachLangModeRef.current = coachLanguageMode;
+  }, [coachLanguageMode]);
+
+  useEffect(() => {
+    prescriptionInstructionsRef.current = clinicianNotes || definition?.description || '';
+  }, [clinicianNotes, definition?.description]);
+
+  useEffect(() => {
     const voiceEngine = createVoiceGuidanceEngine(exerciseSlug, {
-      onSpeechStart: () => setIsSpeaking(true),
-      onSpeechEnd: () => setIsSpeaking(false),
+      languageMode: coachLangModeRef.current,
+      onSpeechStart: () => {
+        setIsSpeaking(true);
+        listenerRef.current?.pauseForTts();
+      },
+      onSpeechEnd: () => {
+        setIsSpeaking(false);
+        listenerRef.current?.resumeAfterTts();
+      },
+      onCaption: (caption) => {
+        setLastCaption(caption);
+      },
+      onAvailabilityChange: (avail) => {
+        setVoiceAvailability(avail);
+      },
     });
     voiceEngineRef.current = voiceEngine;
 
@@ -146,19 +217,282 @@ const ActiveExerciseSession = ({ config, onNavigate, isAuthenticated }) => {
     };
   }, [exerciseSlug]);
 
+  const emitCoachReply = useCallback(
+    (teOrEnText, englishFallbackText, lang, { isSafety = false } = {}) => {
+      setLastCaption({
+        text: teOrEnText,
+        spokenText: englishFallbackText,
+        lang,
+        fallback: lang === 'te' && !voiceAvailability.teAvailable,
+        fallbackReason: lang === 'te' && !voiceAvailability.teAvailable ? 'telugu_voice_unavailable' : null,
+      });
+
+      const engine = voiceEngineRef.current;
+      if (!engine || !engine.enabled) return;
+      if (isSafety) {
+        engine.speakSafetyAlert(teOrEnText, {
+          lang,
+          englishFallback: englishFallbackText,
+        });
+      } else {
+        engine.speakCommandResponse(teOrEnText, {
+          lang,
+          englishFallback: englishFallbackText,
+        });
+      }
+    },
+    [voiceAvailability.teAvailable]
+  );
+
+  const handleTriggerPainSafetyLock = useCallback(
+    (langOverride = null) => {
+      const resolvedLang =
+        langOverride ||
+        (coachLangModeRef.current === 'te'
+          ? 'te'
+          : coachLangModeRef.current === 'en'
+          ? 'en'
+          : voiceEngineRef.current?.resolvedLanguage || 'en');
+
+      controllerRef.current?.pause();
+      setIsPaused(true);
+      setSafetyPauseReason('pain');
+      voiceEngineRef.current?.stop();
+
+      const msg = BILINGUAL_GENERAL_CUES[resolvedLang]?.painPause || BILINGUAL_GENERAL_CUES.en.painPause;
+      emitCoachReply(msg, BILINGUAL_GENERAL_CUES.en.painPause, resolvedLang, { isSafety: true });
+    },
+    [emitCoachReply]
+  );
+
+  const handleVoiceCommand = useCallback(
+    (parsed) => {
+      if (!parsed || !parsed.transcript) return;
+      setLastHeardTranscript(parsed.transcript);
+
+      const engine = voiceEngineRef.current;
+      if (coachLangModeRef.current === 'auto' && parsed.detectedLang) {
+        engine?.setDetectedLanguage(parsed.detectedLang);
+      }
+
+      const activeLang =
+        coachLangModeRef.current === 'te'
+          ? 'te'
+          : coachLangModeRef.current === 'en'
+          ? 'en'
+          : parsed.detectedLang || engine?.resolvedLanguage || 'en';
+
+      switch (parsed.command) {
+        case VOICE_COMMANDS.PAIN_ALERT:
+          handleTriggerPainSafetyLock(activeLang);
+          break;
+
+        case VOICE_COMMANDS.PAUSE_EXERCISE:
+        case VOICE_COMMANDS.REST_REQUEST: {
+          controllerRef.current?.pause();
+          setIsPaused(true);
+          engine?.stop();
+          const msg = BILINGUAL_GENERAL_CUES[activeLang]?.paused || BILINGUAL_GENERAL_CUES.en.paused;
+          emitCoachReply(msg, BILINGUAL_GENERAL_CUES.en.paused, activeLang);
+          break;
+        }
+
+        case VOICE_COMMANDS.STOP_EXERCISE: {
+          controllerRef.current?.pause();
+          setIsPaused(true);
+          engine?.stop();
+          const msg = BILINGUAL_GENERAL_CUES[activeLang]?.stopped || BILINGUAL_GENERAL_CUES.en.stopped;
+          emitCoachReply(msg, BILINGUAL_GENERAL_CUES.en.stopped, activeLang);
+          break;
+        }
+
+        case VOICE_COMMANDS.RESUME_EXERCISE:
+        case VOICE_COMMANDS.START_EXERCISE: {
+          if (safetyPauseReasonRef.current === 'pain') {
+            const msg =
+              BILINGUAL_GENERAL_CUES[activeLang]?.painResumeConfirmRequired ||
+              BILINGUAL_GENERAL_CUES.en.painResumeConfirmRequired;
+            emitCoachReply(msg, BILINGUAL_GENERAL_CUES.en.painResumeConfirmRequired, activeLang, { isSafety: true });
+            break;
+          }
+          controllerRef.current?.resume();
+          engine?.resetFrameStreaks();
+          setIsPaused(false);
+          const msg = BILINGUAL_GENERAL_CUES[activeLang]?.resumed || BILINGUAL_GENERAL_CUES.en.resumed;
+          emitCoachReply(msg, BILINGUAL_GENERAL_CUES.en.resumed, activeLang);
+          break;
+        }
+
+        case VOICE_COMMANDS.SWITCH_TO_TELUGU: {
+          setCoachLanguageMode('te');
+          engine?.setLanguageMode('te');
+          listenerRef.current?.setLanguageMode('te');
+          const msg = BILINGUAL_GENERAL_CUES.te.switchedToTelugu;
+          emitCoachReply(msg, BILINGUAL_GENERAL_CUES.en.switchedToTelugu, 'te');
+          break;
+        }
+
+        case VOICE_COMMANDS.SWITCH_TO_ENGLISH: {
+          setCoachLanguageMode('en');
+          engine?.setLanguageMode('en');
+          listenerRef.current?.setLanguageMode('en');
+          const msg = BILINGUAL_GENERAL_CUES.en.switchedToEnglish;
+          emitCoachReply(msg, BILINGUAL_GENERAL_CUES.en.switchedToEnglish, 'en');
+          break;
+        }
+
+        case VOICE_COMMANDS.REPEAT_INSTRUCTION: {
+          const fallbackPrepare =
+            BILINGUAL_EXERCISE_CUES[exerciseSlug]?.[activeLang]?.prepare ||
+            definition?.feedbackRules?.start ||
+            'Follow one slow movement cue at a time.';
+          const enPrepare =
+            BILINGUAL_EXERCISE_CUES[exerciseSlug]?.en?.prepare ||
+            definition?.feedbackRules?.start ||
+            'Follow one slow movement cue at a time.';
+          const didSpeak = engine?.enabled ? engine.repeatLastInstruction() : false;
+          if (!didSpeak) {
+            emitCoachReply(fallbackPrepare, enPrepare, activeLang);
+          }
+          break;
+        }
+
+        case VOICE_COMMANDS.REPS_REMAINING:
+        case VOICE_COMMANDS.EXPLAIN_EXERCISE:
+        case VOICE_COMMANDS.WHEN_TO_REST: {
+          const ctx = {
+            exerciseSlug,
+            exerciseName,
+            targetReps,
+            currentRepsInSet: currentRepsRef.current,
+            currentSet: currentSetRef.current,
+            targetSets,
+            clinicianNotes: prescriptionInstructionsRef.current,
+            postureAlert: latestPostureAlertRef.current,
+          };
+          const replyText = buildConversationalResponse(parsed.command, ctx, activeLang);
+          const enFallback = buildConversationalResponse(parsed.command, ctx, 'en');
+          emitCoachReply(replyText, enFallback, activeLang);
+          break;
+        }
+
+        default: {
+          const unknownMsg =
+            BILINGUAL_GENERAL_CUES[activeLang]?.unknownCommand || BILINGUAL_GENERAL_CUES.en.unknownCommand;
+          emitCoachReply(unknownMsg, BILINGUAL_GENERAL_CUES.en.unknownCommand, activeLang);
+          break;
+        }
+      }
+    },
+    [definition?.feedbackRules?.start, emitCoachReply, exerciseName, exerciseSlug, handleTriggerPainSafetyLock, targetReps, targetSets]
+  );
+
+  useEffect(() => {
+    const listener = createVoiceCommandListener({
+      languageMode: coachLangModeRef.current,
+      onCommand: handleVoiceCommand,
+      onStatusChange: ({ status, error }) => {
+        setRecognitionStatus(status);
+        setRecognitionError(error || null);
+        if (status === RECOGNITION_STATUS.PERMISSION_DENIED || status === RECOGNITION_STATUS.UNSUPPORTED) {
+          setMicEnabled(false);
+        }
+      },
+      onError: ({ message }) => {
+        if (message) setRecognitionError(message);
+      },
+    });
+    listenerRef.current = listener;
+
+    return () => {
+      listener.dispose();
+      if (listenerRef.current === listener) {
+        listenerRef.current = null;
+      }
+    };
+  }, [handleVoiceCommand]);
+
   const handleToggleVoiceGuidance = useCallback(() => {
     const next = !voiceEnabled;
     setVoiceEnabled(next);
     const engine = voiceEngineRef.current;
     if (engine) {
       engine.setEnabled(next, {
-        announceOnEnable: next && !isPausedRef.current,
+        announceOnEnable: next && !isPausedRef.current && !safetyPauseReasonRef.current,
       });
     }
     if (!next) {
       setIsSpeaking(false);
     }
   }, [voiceEnabled]);
+
+  const handleChangeLanguageMode = useCallback((mode) => {
+    setCoachLanguageMode(mode);
+    voiceEngineRef.current?.setLanguageMode(mode);
+    listenerRef.current?.setLanguageMode(mode);
+  }, []);
+
+  const handleToggleMic = useCallback(() => {
+    const listener = listenerRef.current;
+    if (!listener) return;
+    if (micEnabled) {
+      listener.stop();
+      setMicEnabled(false);
+      setRecognitionError(null);
+    } else {
+      const started = listener.start();
+      setMicEnabled(Boolean(started));
+    }
+  }, [micEnabled]);
+
+  const handleRepeatInstruction = useCallback(() => {
+    const engine = voiceEngineRef.current;
+    const lang = engine?.resolvedLanguage || (coachLanguageMode === 'te' ? 'te' : 'en');
+    const prepareText =
+      BILINGUAL_EXERCISE_CUES[exerciseSlug]?.[lang]?.prepare ||
+      definition?.feedbackRules?.start ||
+      'Follow one slow movement cue at a time.';
+    const enPrepare =
+      BILINGUAL_EXERCISE_CUES[exerciseSlug]?.en?.prepare ||
+      definition?.feedbackRules?.start ||
+      'Follow one slow movement cue at a time.';
+
+    if (engine?.enabled) {
+      const spoke = engine.repeatLastInstruction();
+      if (!spoke) {
+        emitCoachReply(prepareText, enPrepare, lang);
+      }
+    } else {
+      emitCoachReply(prepareText, enPrepare, lang);
+    }
+  }, [coachLanguageMode, definition?.feedbackRules?.start, emitCoachReply, exerciseSlug]);
+
+  const handleToggleScreenExpand = useCallback(() => {
+    setIsScreenExpanded((prev) => !prev);
+  }, []);
+
+  useEffect(() => {
+    if (!isScreenExpanded || typeof window === 'undefined') return undefined;
+    layoutRef.current?.scrollTo?.({ top: 0 });
+    window.scrollTo?.({ top: 0 });
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        setIsScreenExpanded(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isScreenExpanded]);
+
+  const handleConfirmPainFreeResume = useCallback(() => {
+    setSafetyPauseReason(null);
+    controllerRef.current?.resume();
+    voiceEngineRef.current?.resetFrameStreaks();
+    setIsPaused(false);
+    const lang = voiceEngineRef.current?.resolvedLanguage || (coachLanguageMode === 'te' ? 'te' : 'en');
+    const msg = BILINGUAL_GENERAL_CUES[lang]?.resumed || BILINGUAL_GENERAL_CUES.en.resumed;
+    emitCoachReply(msg, BILINGUAL_GENERAL_CUES.en.resumed, lang);
+  }, [coachLanguageMode, emitCoachReply]);
 
   useEffect(() => {
     const ctrl = createSessionController({
@@ -230,6 +564,7 @@ const ActiveExerciseSession = ({ config, onNavigate, isAuthenticated }) => {
       if (data?.feedbackData) {
         setRealtimeFeedback(data.feedbackData);
       }
+      latestPostureAlertRef.current = data?.analysis?.postureAlert || null;
 
       const activeAngle = data?.activeAngle?.isValid ? data.activeAngle.angle : null;
 
@@ -284,6 +619,9 @@ const ActiveExerciseSession = ({ config, onNavigate, isAuthenticated }) => {
   );
 
   const handlePauseResume = useCallback(() => {
+    if (safetyPauseReasonRef.current === 'pain') {
+      return;
+    }
     const ctrl = controllerRef.current;
     if (!ctrl) return;
     if (isPaused) {
@@ -305,7 +643,7 @@ const ActiveExerciseSession = ({ config, onNavigate, isAuthenticated }) => {
     setLatestQuality(null);
     setRealtimeFeedback(null);
     setResetKey((prev) => prev + 1);
-    if (isPaused && controllerRef.current) {
+    if (isPaused && !safetyPauseReasonRef.current && controllerRef.current) {
       controllerRef.current.resume();
       setIsPaused(false);
     }
@@ -317,6 +655,7 @@ const ActiveExerciseSession = ({ config, onNavigate, isAuthenticated }) => {
     if (!ctrl) return;
 
     voiceEngineRef.current?.stop();
+    listenerRef.current?.stop();
     setIsSaving(true);
     clearInterval(timerIntervalRef.current);
 
@@ -334,6 +673,7 @@ const ActiveExerciseSession = ({ config, onNavigate, isAuthenticated }) => {
 
   const handleExitSession = useCallback(() => {
     voiceEngineRef.current?.stop();
+    listenerRef.current?.stop();
     clearInterval(timerIntervalRef.current);
     if (controllerRef.current) {
       controllerRef.current.cancel();
@@ -348,7 +688,10 @@ const ActiveExerciseSession = ({ config, onNavigate, isAuthenticated }) => {
       : null;
 
   return (
-    <div className="dashboard-layout">
+    <div
+      ref={layoutRef}
+      className={`dashboard-layout session-page-layout ${isScreenExpanded ? 'session-page-expanded' : ''}`}
+    >
       <Sidebar activePage="session" onNavigate={onNavigate} />
 
       <main className="dashboard-content">
@@ -410,8 +753,9 @@ const ActiveExerciseSession = ({ config, onNavigate, isAuthenticated }) => {
         )}
 
         <div className="session-container">
-          <div>
+          <div className="session-main-column">
             <div
+              className="session-top-toolbar"
               style={{
                 display: 'flex',
                 alignItems: 'center',
@@ -459,64 +803,300 @@ const ActiveExerciseSession = ({ config, onNavigate, isAuthenticated }) => {
                 <div />
               )}
 
-              {/* Accessible AI Voice Guidance Switch (Default OFF) */}
-              <div
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 10,
-                  padding: '6px 12px',
-                  borderRadius: 'var(--radius-md)',
-                  background: voiceEnabled ? 'var(--primary-50, #eff6ff)' : 'var(--bg-card)',
-                  border: `1px solid ${voiceEnabled ? 'var(--primary-300, #93c5fd)' : 'var(--border-light)'}`,
-                }}
-              >
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-main)' }}>
-                  {voiceEnabled ? (
-                    <VolumeOnIcon size={16} style={{ color: 'var(--primary-600)' }} />
-                  ) : (
-                    <VolumeOffIcon size={16} style={{ color: 'var(--text-muted)' }} />
-                  )}
-                  <span>AI Voice Guidance</span>
-                </span>
+              {/* Accessible AI Voice Guidance Switch & Two-Way Bilingual Controls (Default OFF) */}
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                {/* Language Mode Selector: English / Telugu / Auto */}
+                <div
+                  role="group"
+                  aria-label="Coach Language"
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    borderRadius: 'var(--radius-sm)',
+                    background: 'var(--bg-card)',
+                    border: '1px solid var(--border-light)',
+                    padding: 2,
+                  }}
+                >
+                  {[
+                    { id: 'en', label: 'English' },
+                    { id: 'te', label: 'తెలుగు (Telugu)' },
+                    { id: 'auto', label: 'Auto' },
+                  ].map((opt) => {
+                    const active = coachLanguageMode === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => handleChangeLanguageMode(opt.id)}
+                        aria-pressed={active}
+                        style={{
+                          padding: '4px 10px',
+                          fontSize: '0.75rem',
+                          fontWeight: active ? 700 : 500,
+                          borderRadius: 4,
+                          border: 'none',
+                          background: active ? 'var(--primary-600)' : 'transparent',
+                          color: active ? '#ffffff' : 'var(--text-main)',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
 
-                {voiceSupported ? (
-                  <button
-                    id="ai-voice-guidance-toggle"
-                    type="button"
-                    role="switch"
-                    aria-checked={voiceEnabled}
-                    aria-label="AI Voice Guidance"
-                    onClick={handleToggleVoiceGuidance}
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 6,
-                      padding: '4px 10px',
-                      borderRadius: '9999px',
-                      border: 'none',
-                      cursor: 'pointer',
-                      fontSize: '0.74rem',
-                      fontWeight: 700,
-                      letterSpacing: '0.04em',
-                      background: voiceEnabled ? 'var(--primary-600)' : 'var(--bg-subtle, #e2e8f0)',
-                      color: voiceEnabled ? '#ffffff' : 'var(--text-muted)',
-                    }}
-                  >
-                    <span>{voiceEnabled ? 'ON' : 'OFF'}</span>
-                    {voiceEnabled && isSpeaking && (
-                      <span aria-hidden="true" style={{ fontSize: '0.68rem', opacity: 0.9 }}>
-                        • Speaking
-                      </span>
+                {/* Accessible AI Voice Guidance Switch (Default OFF) */}
+                <div
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 10,
+                    padding: '6px 12px',
+                    borderRadius: 'var(--radius-md)',
+                    background: voiceEnabled ? 'var(--primary-50, #eff6ff)' : 'var(--bg-card)',
+                    border: `1px solid ${voiceEnabled ? 'var(--primary-300, #93c5fd)' : 'var(--border-light)'}`,
+                  }}
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-main)' }}>
+                    {voiceEnabled ? (
+                      <VolumeOnIcon size={16} style={{ color: 'var(--primary-600)' }} />
+                    ) : (
+                      <VolumeOffIcon size={16} style={{ color: 'var(--text-muted)' }} />
                     )}
-                  </button>
-                ) : (
-                  <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', fontWeight: 500 }}>
-                    OFF (Speech unavailable in this browser)
+                    <span>AI Voice Guidance</span>
                   </span>
-                )}
+
+                  {voiceSupported ? (
+                    <button
+                      id="ai-voice-guidance-toggle"
+                      type="button"
+                      role="switch"
+                      aria-checked={voiceEnabled}
+                      aria-label="AI Voice Guidance"
+                      onClick={handleToggleVoiceGuidance}
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        padding: '4px 10px',
+                        borderRadius: '9999px',
+                        border: 'none',
+                        cursor: 'pointer',
+                        fontSize: '0.74rem',
+                        fontWeight: 700,
+                        letterSpacing: '0.04em',
+                        background: voiceEnabled ? 'var(--primary-600)' : 'var(--bg-subtle, #e2e8f0)',
+                        color: voiceEnabled ? '#ffffff' : 'var(--text-muted)',
+                      }}
+                    >
+                      <span>{voiceEnabled ? 'ON' : 'OFF'}</span>
+                      {voiceEnabled && isSpeaking && (
+                        <span aria-hidden="true" style={{ fontSize: '0.68rem', opacity: 0.9 }}>
+                          • Speaking
+                        </span>
+                      )}
+                    </button>
+                  ) : (
+                    <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', fontWeight: 500 }}>
+                      OFF (Speech unavailable in this browser)
+                    </span>
+                  )}
+                </div>
+
+                {/* Two-Way Microphone Control */}
+                <button
+                  id="ai-voice-mic-toggle"
+                  type="button"
+                  onClick={handleToggleMic}
+                  disabled={!speechRecSupported}
+                  aria-pressed={micEnabled}
+                  aria-label={micEnabled ? 'Stop voice commands' : 'Start voice commands'}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    padding: '6px 12px',
+                    borderRadius: 'var(--radius-md)',
+                    border: `1px solid ${micEnabled ? '#22c55e' : 'var(--border-light)'}`,
+                    background: micEnabled ? '#f0fdf4' : 'var(--bg-card)',
+                    color: !speechRecSupported ? 'var(--text-muted)' : micEnabled ? '#15803d' : 'var(--text-main)',
+                    fontSize: '0.78rem',
+                    fontWeight: 600,
+                    cursor: speechRecSupported ? 'pointer' : 'not-allowed',
+                  }}
+                >
+                  {micEnabled ? <MicIcon size={15} /> : <MicOffIcon size={15} />}
+                  <span>
+                    {!speechRecSupported
+                      ? 'Mic Unsupported'
+                      : recognitionStatus === RECOGNITION_STATUS.PAUSED_FOR_TTS
+                      ? 'Listening (Coach Speaking)'
+                      : micEnabled
+                      ? 'Mic Listening'
+                      : 'Speak to Coach'}
+                  </span>
+                </button>
               </div>
             </div>
+
+            {/* Bilingual Audio Preferences & Quick Coach Bar */}
+            <div
+              className="session-audio-prefs"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                flexWrap: 'wrap',
+                padding: '8px 12px',
+                marginBottom: 12,
+                borderRadius: 'var(--radius-md)',
+                background: 'var(--bg-surface)',
+                border: '1px solid var(--border-subtle)',
+                fontSize: '0.78rem',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: 'var(--text-muted)', fontWeight: 600 }}>
+                  <span>Speed ({voiceRate.toFixed(2)}x)</span>
+                  <input
+                    type="range"
+                    min="0.75"
+                    max="1.25"
+                    step="0.05"
+                    value={voiceRate}
+                    aria-label="Voice speed"
+                    onChange={(e) => {
+                      const next = Number(e.target.value);
+                      setVoiceRate(next);
+                      voiceEngineRef.current?.setRate(next);
+                    }}
+                    style={{ width: 76 }}
+                  />
+                </label>
+
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: 'var(--text-muted)', fontWeight: 600 }}>
+                  <span>Vol ({Math.round(voiceVolume * 100)}%)</span>
+                  <input
+                    type="range"
+                    min="0"
+                    max="1"
+                    step="0.1"
+                    value={voiceVolume}
+                    aria-label="Voice volume"
+                    onChange={(e) => {
+                      const next = Number(e.target.value);
+                      setVoiceVolume(next);
+                      voiceEngineRef.current?.setVolume(next);
+                    }}
+                    style={{ width: 68 }}
+                  />
+                </label>
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  onClick={handleRepeatInstruction}
+                  style={{
+                    padding: '4px 10px',
+                    borderRadius: 'var(--radius-sm)',
+                    border: '1px solid var(--border-light)',
+                    background: 'var(--bg-card)',
+                    color: 'var(--text-main)',
+                    fontSize: '0.76rem',
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                  }}
+                >
+                  Repeat Cue
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleTriggerPainSafetyLock()}
+                  style={{
+                    padding: '4px 10px',
+                    borderRadius: 'var(--radius-sm)',
+                    border: '1px solid #fecaca',
+                    background: '#fef2f2',
+                    color: '#b91c1c',
+                    fontSize: '0.76rem',
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                  }}
+                >
+                  Report Pain / Pause
+                </button>
+              </div>
+            </div>
+
+            {/* Honest Telugu Device Voice Fallback Notice */}
+            {(coachLanguageMode === 'te' || lastCaption?.fallback) && !voiceAvailability.teAvailable && (
+              <div
+                role="status"
+                style={{
+                  marginBottom: 12,
+                  padding: '8px 12px',
+                  borderRadius: 'var(--radius-md)',
+                  background: '#eff6ff',
+                  border: '1px solid #bfdbfe',
+                  color: '#1e3a8a',
+                  fontSize: '0.78rem',
+                }}
+              >
+                Telugu speech voice is unavailable on this browser/device — Telugu instructions appear visually below, with clear English spoken fallback when Voice Guidance is ON.
+              </div>
+            )}
+
+            {/* Speech Recognition Error / Permission Banner */}
+            {recognitionError && (
+              <div
+                role="alert"
+                style={{
+                  marginBottom: 12,
+                  padding: '8px 12px',
+                  borderRadius: 'var(--radius-md)',
+                  background: '#fff7ed',
+                  border: '1px solid #fed7aa',
+                  color: '#9a3412',
+                  fontSize: '0.78rem',
+                }}
+              >
+                {recognitionError}
+              </div>
+            )}
+
+            {/* Pain Safety Lock Banner Requiring Explicit Confirmation Before Resume */}
+            {safetyPauseReason === 'pain' && (
+              <div
+                role="alert"
+                style={{
+                  marginBottom: 12,
+                  padding: '14px 16px',
+                  borderRadius: 'var(--radius-md)',
+                  background: '#fef2f2',
+                  border: '2px solid #ef4444',
+                  color: '#7f1d1d',
+                }}
+              >
+                <div style={{ fontWeight: 800, fontSize: '0.95rem', marginBottom: 4 }}>
+                  Safety Pause: Pain or Discomfort Reported
+                </div>
+                <div style={{ fontSize: '0.84rem', marginBottom: 10 }}>
+                  {lastCaption?.text || BILINGUAL_GENERAL_CUES.en.painPause}
+                </div>
+                <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                  <Button variant="success" size="sm" onClick={handleConfirmPainFreeResume}>
+                    Confirm Pain-Free to Resume
+                  </Button>
+                  <Button variant="outline" size="sm" onClick={handleCompleteRoutine} disabled={isSaving}>
+                    Stop & Save Progress
+                  </Button>
+                </div>
+              </div>
+            )}
 
             <PoseCameraView
               onPoseDetected={handlePoseDetected}
@@ -525,7 +1105,95 @@ const ActiveExerciseSession = ({ config, onNavigate, isAuthenticated }) => {
               exerciseId={exerciseSlug}
               resetKey={resetKey}
               selectedSide={selectedSide}
+              className={isScreenExpanded ? 'pose-camera-expanded' : ''}
             />
+
+            {isScreenExpanded && (
+              <div
+                className="session-expanded-quickbar"
+                data-testid="expanded-session-quickbar"
+                role="region"
+                aria-label="Expanded session controls"
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', fontSize: '0.84rem' }}>
+                  <span style={{ fontWeight: 800, color: 'var(--primary-600)' }}>
+                    Reps: {currentRepsInSet}/{targetReps} • Set {currentSet}/{targetSets}
+                  </span>
+                  <span style={{ color: 'var(--text-muted)', fontWeight: 600 }}>
+                    {poseData.isTracking ? `AI Tracking: ${poseData.score}%` : `Camera: ${cameraStatus}`}
+                  </span>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    disabled={!voiceSupported}
+                    onClick={handleToggleVoiceGuidance}
+                    style={{
+                      padding: '6px 10px',
+                      borderRadius: 'var(--radius-sm)',
+                      border: `1px solid ${voiceEnabled ? 'var(--primary-400)' : 'var(--border-light)'}`,
+                      background: voiceEnabled ? 'var(--primary-50, #eff6ff)' : 'var(--bg-card)',
+                      color: voiceEnabled ? 'var(--primary-700)' : 'var(--text-main)',
+                      fontSize: '0.76rem',
+                      fontWeight: 700,
+                      cursor: voiceSupported ? 'pointer' : 'not-allowed',
+                    }}
+                  >
+                    Voice: {voiceEnabled ? 'ON' : 'OFF'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!speechRecSupported}
+                    onClick={handleToggleMic}
+                    style={{
+                      padding: '6px 10px',
+                      borderRadius: 'var(--radius-sm)',
+                      border: `1px solid ${micEnabled ? '#22c55e' : 'var(--border-light)'}`,
+                      background: micEnabled ? '#f0fdf4' : 'var(--bg-card)',
+                      color: micEnabled ? '#15803d' : 'var(--text-main)',
+                      fontSize: '0.76rem',
+                      fontWeight: 700,
+                      cursor: speechRecSupported ? 'pointer' : 'not-allowed',
+                    }}
+                  >
+                    {micEnabled ? 'Mic: ON' : 'Mic'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={safetyPauseReason === 'pain'}
+                    onClick={handlePauseResume}
+                    style={{
+                      padding: '6px 12px',
+                      borderRadius: 'var(--radius-sm)',
+                      border: '1px solid var(--border-light)',
+                      background: isPaused ? '#f0fdf4' : 'var(--bg-card)',
+                      color: isPaused ? '#15803d' : 'var(--text-main)',
+                      fontSize: '0.78rem',
+                      fontWeight: 700,
+                      cursor: safetyPauseReason === 'pain' ? 'not-allowed' : 'pointer',
+                    }}
+                  >
+                    {safetyPauseReason === 'pain' ? 'Pain Lock' : isPaused ? 'Resume' : 'Pause'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleTriggerPainSafetyLock()}
+                    style={{
+                      padding: '6px 12px',
+                      borderRadius: 'var(--radius-sm)',
+                      border: '1px solid #fecaca',
+                      background: '#fef2f2',
+                      color: '#b91c1c',
+                      fontSize: '0.78rem',
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Report Pain / Pause
+                  </button>
+                </div>
+              </div>
+            )}
 
             {/* Real-Time Live Coaching Feedback Banner */}
             <div
@@ -588,8 +1256,42 @@ const ActiveExerciseSession = ({ config, onNavigate, isAuthenticated }) => {
               </div>
             </div>
 
+            {/* Bilingual Two-Way Voice Coach Transcript & Caption Display */}
+            {(lastCaption || lastHeardTranscript) && (
+              <div
+                className="session-voice-captions"
+                aria-live="polite"
+                style={{
+                  marginTop: 10,
+                  padding: '10px 14px',
+                  borderRadius: 'var(--radius-md)',
+                  background: 'var(--bg-surface)',
+                  border: '1px solid var(--border-subtle)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 4,
+                  fontSize: '0.82rem',
+                }}
+              >
+                {lastCaption && (
+                  <div style={{ color: 'var(--text-main)', fontWeight: 600 }}>
+                    <span style={{ color: 'var(--primary-600)', marginRight: 6 }}>
+                      Coach ({lastCaption.lang === 'te' ? 'తెలుగు' : 'EN'}):
+                    </span>
+                    <span>{lastCaption.text}</span>
+                  </div>
+                )}
+                {lastHeardTranscript && (
+                  <div style={{ color: 'var(--text-muted)' }}>
+                    <strong>Heard:</strong> “{lastHeardTranscript}”
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Session Controls Dock */}
             <div
+              className="session-controls-dock"
               style={{
                 display: 'flex',
                 alignItems: 'center',
@@ -617,9 +1319,10 @@ const ActiveExerciseSession = ({ config, onNavigate, isAuthenticated }) => {
                     variant={isPaused ? 'success' : 'secondary'}
                     size="md"
                     icon={isPaused ? PlayIcon : PauseIcon}
+                    disabled={safetyPauseReason === 'pain'}
                     onClick={handlePauseResume}
                   >
-                    {isPaused ? 'Resume' : 'Pause'}
+                    {safetyPauseReason === 'pain' ? 'Pain Lock Active' : isPaused ? 'Resume' : 'Pause'}
                   </Button>
                   <Button variant="outline" size="md" icon={RefreshIcon} onClick={handleResetSet}>
                     Reset Current Set
@@ -639,7 +1342,7 @@ const ActiveExerciseSession = ({ config, onNavigate, isAuthenticated }) => {
             </div>
           </div>
 
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+          <div className="session-side-column" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
             <Card title="Session Progress" subtitle={`Set ${currentSet} of ${targetSets}`}>
               <div style={{ textAlign: 'center', padding: '12px 0' }}>
                 <div
@@ -821,6 +1524,19 @@ const ActiveExerciseSession = ({ config, onNavigate, isAuthenticated }) => {
           </div>
         </div>
       </main>
+
+      {/* Floating Expand / Restore Screen Action Button */}
+      <button
+        id="session-expand-toggle"
+        type="button"
+        className={`session-expand-fab ${isScreenExpanded ? 'is-expanded' : ''}`}
+        aria-label={isScreenExpanded ? 'Restore Screen' : 'Expand Screen'}
+        aria-pressed={isScreenExpanded}
+        onClick={handleToggleScreenExpand}
+      >
+        {isScreenExpanded ? <MinimizeIcon size={17} /> : <MaximizeIcon size={17} />}
+        <span>{isScreenExpanded ? 'Restore' : 'Expand Screen'}</span>
+      </button>
     </div>
   );
 };
