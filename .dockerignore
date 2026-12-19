@@ -1,0 +1,16 @@
+.git
+.gitignore
+.vscode
+docs
+**/node_modules
+frontend/dist
+**/__pycache__
+**/*.pyc
+.pytest_cache
+.venv
+venv
+**/.env
+**/.env.*
+backend/credentials.json
+backend/tests
+README.md
