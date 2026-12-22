@@ -388,7 +388,8 @@ assert(
     registerSrc.includes('Rehabilitation Preferences (Optional)') &&
     registerSrc.includes('Indicates required fields') &&
     registerSrc.includes('Creating Account…') &&
-    registerSrc.includes("await register(formData.fullName.trim(), formData.email.trim(), formData.password)") &&
+    registerSrc.includes("await register(formData.fullName.trim(), formData.email.trim(), formData.password,") &&
+    registerSrc.includes('registration-pending-confirmation') &&
     registerSrc.includes("onNavigate('login', { role: 'patient' })"),
   'RegisterPage groups fields cleanly, explains required fields, enforces loading guard, and routes Sign In to patient login'
 );

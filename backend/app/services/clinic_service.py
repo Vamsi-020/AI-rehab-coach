@@ -166,7 +166,7 @@ async def update_clinic_settings(
         merged = {**base, **raw_updates}
         if merged["closing_time"] <= merged["opening_time"]:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="closing_time must be strictly after opening_time.",
             )
 

@@ -6,7 +6,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from backend.app.core.logging import logger
-from backend.app.database.connection import sanitize_connection_error
+from backend.app.database.pg_connection import sanitize_postgres_error
 
 
 class AppException(Exception):
@@ -81,11 +81,11 @@ def register_exception_handlers(app: FastAPI) -> None:
             f"Validation error on {request.method} {request.url.path}: {safe_fields}"
         )
         return JSONResponse(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             content={
                 "status": "error",
                 "message": "Request validation failed",
-                "status_code": status.HTTP_422_UNPROCESSABLE_ENTITY,
+                "status_code": status.HTTP_422_UNPROCESSABLE_CONTENT,
                 "details": safe_fields,
             },
         )
@@ -93,7 +93,7 @@ def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
         logger.error(
-            f"Unhandled server exception on {request.method} {request.url.path}: {sanitize_connection_error(exc)}"
+            f"Unhandled server exception on {request.method} {request.url.path}: {sanitize_postgres_error(exc)}"
         )
         return JSONResponse(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

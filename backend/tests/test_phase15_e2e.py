@@ -37,7 +37,18 @@ def test_complete_cross_role_end_to_end_workflow():
             },
         )
         assert reg_res.status_code == 201
+        assert reg_res.json()["user"]["status"] == "pending"
+        assert reg_res.json()["user"]["is_active"] is False
         patient_uid = reg_res.json()["user"]["id"]
+
+        # Pending patient cannot log in prior to clinical approval
+        assert (
+            client.post(
+                "/api/v1/auth/login",
+                json={"email": "e2e-patient@clinic.org", "password": "PatientPass123!"},
+            ).status_code
+            == 403
+        )
 
         admin_login = client.post(
             "/api/v1/auth/login",
@@ -46,7 +57,7 @@ def test_complete_cross_role_end_to_end_workflow():
         assert admin_login.status_code == 200
         admin_headers = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
 
-        # Admin provisions physiotherapist & assigns patient
+        # Admin provisions physiotherapist & assigns pending patient, then approves registration
         prov_res = client.post(
             "/api/v1/auth/admin/users",
             json={
@@ -68,6 +79,14 @@ def test_complete_cross_role_end_to_end_workflow():
         assert assign_res.status_code == 200
         patient_profile_id = assign_res.json()["patient_profile_id"]
         assert assign_res.json()["assigned_therapist_id"] == physio_uid
+
+        approve_res = client.post(
+            f"/api/v1/admin/registrations/{patient_uid}/approve",
+            headers=admin_headers,
+        )
+        assert approve_res.status_code == 200
+        assert approve_res.json()["registration"]["status"] == "active"
+        assert approve_res.json()["registration"]["is_active"] is True
 
         # Account deactivation & reactivation check
         deact = client.patch(

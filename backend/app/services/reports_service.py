@@ -95,7 +95,7 @@ def _parse_dates_or_422(date_from: Optional[str], date_to: Optional[str]) -> Tup
     try:
         return validate_report_date_range(date_from, date_to)
     except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
 
 
 def _compute_appt_stats(rows: List[AppointmentORM]) -> AppointmentStatsResponse:

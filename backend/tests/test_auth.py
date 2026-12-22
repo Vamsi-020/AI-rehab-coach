@@ -78,9 +78,13 @@ class TestRegisterEndpoint:
 
         assert resp.status_code == 201
         data = resp.json()
+        assert data["requires_approval"] is True
+        assert "access_token" not in data
         assert data["user"]["email"] == _SAMPLE_USER["email"]
         assert data["user"]["full_name"] == _SAMPLE_USER["full_name"]
         assert data["user"]["role"] == "patient"
+        assert data["user"]["status"] == "pending"
+        assert data["user"]["is_active"] is False
         assert "password" not in str(data)
         assert "hashed_password" not in str(data)
 

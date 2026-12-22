@@ -58,7 +58,9 @@ def _reset_and_migrate_postgres(admin_dsn: str, app_password: str) -> str:
 
     cfg = _make_alembic_cfg(admin_dsn)
     command.upgrade(cfg, "head")
-    # Verify rollback of 0004 -> 0003 -> 0002 and repeatable upgrade -> zero schema drift
+    # Verify rollback of 0005 -> 0004 -> 0003 -> 0002 and repeatable upgrade -> zero schema drift
+    command.downgrade(cfg, "0004_notif_scoped_auth")
+    command.upgrade(cfg, "head")
     command.downgrade(cfg, "0003_runtime_rls_policies")
     command.upgrade(cfg, "head")
     command.downgrade(cfg, "0002_enable_rls")
@@ -226,7 +228,7 @@ def test_real_postgres17_rls_and_full_workflows():
             == 403
         )
 
-        # Logins as Admin, Therapist 1, Therapist 2, Patient A, Patient B
+        # Logins as Admin, Therapist 1, Therapist 2; pending patients are blocked until approved
         def _login(email: str, pw: str):
             res = client.post("/api/v1/auth/login", json={"email": email, "password": pw})
             assert res.status_code == 200, res.text
@@ -235,14 +237,24 @@ def test_real_postgres17_rls_and_full_workflows():
         adm_tok = _login("admin_pg@clinic.org", "StrongPass123!")["access_token"]
         t1_tok = _login("pt1_pg@clinic.org", "StrongPass123!")["access_token"]
         t2_tok = _login("pt2_pg@clinic.org", "StrongPass123!")["access_token"]
+        h_adm = {"Authorization": f"Bearer {adm_tok}"}
+        h_t1 = {"Authorization": f"Bearer {t1_tok}"}
+        h_t2 = {"Authorization": f"Bearer {t2_tok}"}
+
+        assert reg_a.json()["user"]["status"] == "pending" and reg_a.json()["user"]["is_active"] is False
+        assert client.post("/api/v1/auth/login", json={"email": "pa_pg@clinic.org", "password": "PatientPass123!"}).status_code == 403
+        assert client.post("/api/v1/auth/login", json={"email": "pb_pg@clinic.org", "password": "PatientPass123!"}).status_code == 403
+
+        pa_uid_pending = reg_a.json()["user"]["id"]
+        pb_uid_pending = reg_b.json()["user"]["id"]
+        assert client.post(f"/api/v1/admin/registrations/{pa_uid_pending}/approve", headers=h_adm).status_code == 200
+        assert client.post(f"/api/v1/admin/registrations/{pb_uid_pending}/approve", headers=h_adm).status_code == 200
+
         pa_login = _login("pa_pg@clinic.org", "PatientPass123!")
         pb_login = _login("pb_pg@clinic.org", "PatientPass123!")
         pa_tok, pa_uid = pa_login["access_token"], pa_login["user"]["id"]
         pb_tok, pb_uid = pb_login["access_token"], pb_login["user"]["id"]
 
-        h_adm = {"Authorization": f"Bearer {adm_tok}"}
-        h_t1 = {"Authorization": f"Bearer {t1_tok}"}
-        h_t2 = {"Authorization": f"Bearer {t2_tok}"}
         h_pa = {"Authorization": f"Bearer {pa_tok}"}
         h_pb = {"Authorization": f"Bearer {pb_tok}"}
 
@@ -540,6 +552,407 @@ def test_real_postgres17_rls_and_full_workflows():
 
         asyncio.run(pg_manager.engine.dispose())
         asyncio.run(_verify_pg_savepoint())
+    finally:
+        if pg_manager.engine is not None and pg_manager.engine is not orig_engine:
+            asyncio.run(pg_manager.engine.dispose())
+        pg_manager.engine = orig_engine
+        pg_manager.session_factory = orig_sf
+        pg_manager.is_connected = orig_connected
+
+
+def test_stage1_patient_approval_rls_in_postgres17():
+    """Verify Stage 1 migration 0004->0005->0004->0005, SECURITY DEFINER functions, referral scoping, and RLS in PG17."""
+    admin_dsn = _plain_psycopg_dsn(_ADMIN_URL)
+    app_pw = secrets.token_hex(16)
+    app_dsn = _plain_psycopg_dsn(_reset_and_migrate_postgres(admin_dsn, app_pw))
+
+    therapist_a = uuid.uuid4()
+    therapist_b = uuid.uuid4()
+    admin_uid = uuid.uuid4()
+    unassigned_patient = uuid.uuid4()
+    assigned_after_admin_patient = uuid.uuid4()
+    referral_patient = uuid.uuid4()
+    pw_hash = hash_password("TestPass123!")
+
+    with psycopg.connect(admin_dsn) as aconn:
+        for idx, (uid, email, role, org, code) in enumerate(
+            [
+                (admin_uid, "admin_s1@clinic.org", "admin", None, None),
+                (therapist_a, "pt_a@clinic.org", "physiotherapist", "Clinic North", "REHAB-A1"),
+                (therapist_b, "pt_b@clinic.org", "physiotherapist", "Clinic North", "REHAB-B1"),
+            ]
+        ):
+            aconn.execute(
+                "INSERT INTO public.users (id, email, full_name, name, hashed_password, role, status, is_active, created_at, updated_at) "
+                "VALUES (%s, %s, %s, %s, %s, %s, 'active', true, NOW(), NOW())",
+                (uid, email, email, email, pw_hash, role),
+            )
+            if role == "physiotherapist":
+                aconn.execute(
+                    "INSERT INTO public.therapists (id, user_id, license_number, specialty, clinic_organization, referral_code, is_accepting_patients, created_at, updated_at) "
+                    "VALUES (%s, %s, %s, 'Orthopedic Rehab', %s, %s, true, NOW(), NOW())",
+                    (uuid.uuid4(), uid, f"LIC-{idx}", org, code),
+                )
+        aconn.commit()
+
+    # Verify invalid referral code raises SQLSTATE 22023 cleanly under rehab_app_user
+    with pytest.raises(psycopg.errors.InvalidParameterValue):
+        with psycopg.connect(app_dsn) as conn:
+            conn.execute(
+                "SELECT * FROM app_private.register_patient_for_approval(%s, 'badref_p@test.com', 'Bad Ref P', %s, 'Knee', 'NO-SUCH-CODE')",
+                (uuid.uuid4(), pw_hash),
+            )
+
+    # Register unassigned, admin-to-assign, and referral-matched patients under rehab_app_user
+    with psycopg.connect(app_dsn) as conn:
+        who = conn.execute(
+            "SELECT current_user, r.rolbypassrls FROM pg_roles r WHERE r.rolname = current_user"
+        ).fetchone()
+        assert who == ("rehab_app_user", False)
+
+        conn.execute(
+            "SELECT * FROM app_private.register_patient_for_approval(%s, 'unassigned_p@test.com', 'Unassigned P', %s, 'Knee', NULL)",
+            (unassigned_patient, pw_hash),
+        )
+        conn.execute(
+            "SELECT * FROM app_private.register_patient_for_approval(%s, 'assigned_p@test.com', 'Assigned Later P', %s, 'Back', NULL)",
+            (assigned_after_admin_patient, pw_hash),
+        )
+        ref_row = conn.execute(
+            "SELECT status, is_active, requested_therapist_user_id, clinic_organization "
+            "FROM app_private.register_patient_for_approval(%s, 'referral_p@test.com', 'Referral P', %s, 'Shoulder', 'rehab-a1')",
+            (referral_patient, pw_hash),
+        ).fetchone()
+        assert ref_row == ("pending", False, therapist_a, "Clinic North")
+
+        chal = conn.execute(
+            "SELECT status, is_active, approval_rejection_reason FROM app_private.get_login_challenge('referral_p@test.com')"
+        ).fetchone()
+        assert chal == ("pending", False, None)
+        jwt_prof = conn.execute(
+            "SELECT status, is_active, approval_rejection_reason FROM app_private.get_jwt_user_profile(%s, NULL)",
+            (referral_patient,),
+        ).fetchone()
+        assert jwt_prof == ("pending", False, None)
+        conn.commit()
+
+    # Unauthenticated rehab_app_user cannot SELECT protected users/patients or call review_patient_registration
+    with psycopg.connect(app_dsn) as conn:
+        assert conn.execute("SELECT count(*) FROM public.users").fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM public.patients").fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT app_private.can_clinician_review_patient(%s)", (referral_patient,)
+        ).fetchone()[0] is False
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        with psycopg.connect(app_dsn) as conn:
+            conn.execute(
+                "SELECT * FROM app_private.review_patient_registration(%s, 'approve', NULL)",
+                (referral_patient,),
+            )
+
+    # Therapist A sees referral_patient via RLS & can_clinician_review_patient, NOT unassigned patients
+    with psycopg.connect(app_dsn) as conn:
+        conn.execute(
+            "SELECT set_config('app.user_id', %s, true), set_config('app.user_role', 'physiotherapist', true)",
+            (str(therapist_a),),
+        )
+        visible_user_ids = {
+            row[0] for row in conn.execute("SELECT id FROM public.users WHERE role = 'patient'").fetchall()
+        }
+        visible_patient_user_ids = {
+            row[0] for row in conn.execute("SELECT user_id FROM public.patients").fetchall()
+        }
+        assert referral_patient in visible_user_ids and referral_patient in visible_patient_user_ids
+        assert unassigned_patient not in visible_user_ids
+        assert assigned_after_admin_patient not in visible_user_ids
+        assert conn.execute("SELECT app_private.can_clinician_review_patient(%s)", (referral_patient,)).fetchone()[0] is True
+        assert conn.execute("SELECT app_private.can_clinician_review_patient(%s)", (unassigned_patient,)).fetchone()[0] is False
+
+    # Therapist A cannot review unassigned patient before Admin assigns them
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        with psycopg.connect(app_dsn) as conn:
+            conn.execute(
+                "SELECT set_config('app.user_id', %s, true), set_config('app.user_role', 'physiotherapist', true)",
+                (str(therapist_a),),
+            )
+            conn.execute(
+                "SELECT * FROM app_private.review_patient_registration(%s, 'approve', NULL)",
+                (assigned_after_admin_patient,),
+            )
+
+    # Therapist B cannot see or approve Therapist A's referral patient
+    with psycopg.connect(app_dsn) as conn:
+        conn.execute(
+            "SELECT set_config('app.user_id', %s, true), set_config('app.user_role', 'physiotherapist', true)",
+            (str(therapist_b),),
+        )
+        b_visible = {row[0] for row in conn.execute("SELECT id FROM public.users WHERE role = 'patient'").fetchall()}
+        assert referral_patient not in b_visible
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        with psycopg.connect(app_dsn) as conn:
+            conn.execute(
+                "SELECT set_config('app.user_id', %s, true), set_config('app.user_role', 'physiotherapist', true)",
+                (str(therapist_b),),
+            )
+            conn.execute(
+                "SELECT * FROM app_private.review_patient_registration(%s, 'approve', NULL)",
+                (referral_patient,),
+            )
+
+    # Physiotherapist cannot approve or reject Admin or another clinician account
+    for protected_target in (admin_uid, therapist_b):
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            with psycopg.connect(app_dsn) as conn:
+                conn.execute(
+                    "SELECT set_config('app.user_id', %s, true), set_config('app.user_role', 'physiotherapist', true)",
+                    (str(therapist_a),),
+                )
+                conn.execute(
+                    "SELECT * FROM app_private.review_patient_registration(%s, 'reject', 'Unauthorized target')",
+                    (protected_target,),
+                )
+
+    # Therapist A approves referral_patient -> status='active', is_active=true, audit + assigned_therapist set
+    with psycopg.connect(app_dsn) as conn:
+        conn.execute(
+            "SELECT set_config('app.user_id', %s, true), set_config('app.user_role', 'physiotherapist', true)",
+            (str(therapist_a),),
+        )
+        row = conn.execute(
+            "SELECT status, is_active, approval_reviewed_by_user_id, assigned_therapist_user_id "
+            "FROM app_private.review_patient_registration(%s, 'approve', NULL)",
+            (referral_patient,),
+        ).fetchone()
+        assert row == ("active", True, therapist_a, therapist_a)
+        conn.commit()
+
+    # Admin assigns assigned_after_admin_patient to Therapist B -> unlocks Therapist B visibility & review
+    with psycopg.connect(app_dsn) as conn:
+        conn.execute(
+            "SELECT set_config('app.user_id', %s, true), set_config('app.user_role', 'admin', true)",
+            (str(admin_uid),),
+        )
+        admin_visible = {row[0] for row in conn.execute("SELECT id FROM public.users WHERE role = 'patient'").fetchall()}
+        assert {unassigned_patient, assigned_after_admin_patient, referral_patient}.issubset(admin_visible)
+        conn.execute(
+            "UPDATE public.patients SET assigned_therapist_user_id = %s WHERE user_id = %s",
+            (therapist_b, assigned_after_admin_patient),
+        )
+        # Admin rejects unassigned_patient with rejection reason
+        rej_row = conn.execute(
+            "SELECT status, is_active, approval_reviewed_by_user_id, approval_rejection_reason "
+            "FROM app_private.review_patient_registration(%s, 'reject', 'Incomplete clinic verification')",
+            (unassigned_patient,),
+        ).fetchone()
+        assert rej_row == ("rejected", False, admin_uid, "Incomplete clinic verification")
+        conn.commit()
+
+    # Verify rejected challenge & Therapist B can now review Admin-assigned patient
+    with psycopg.connect(app_dsn) as conn:
+        chal_rej = conn.execute(
+            "SELECT status, is_active, approval_rejection_reason FROM app_private.get_login_challenge('unassigned_p@test.com')"
+        ).fetchone()
+        assert chal_rej == ("rejected", False, "Incomplete clinic verification")
+
+        conn.execute(
+            "SELECT set_config('app.user_id', %s, true), set_config('app.user_role', 'physiotherapist', true)",
+            (str(therapist_b),),
+        )
+        assert conn.execute(
+            "SELECT app_private.can_clinician_review_patient(%s)", (assigned_after_admin_patient,)
+        ).fetchone()[0] is True
+        app_row = conn.execute(
+            "SELECT status, is_active, approval_reviewed_by_user_id, assigned_therapist_user_id "
+            "FROM app_private.review_patient_registration(%s, 'approve', NULL)",
+            (assigned_after_admin_patient,),
+        ).fetchone()
+        assert app_row == ("active", True, therapist_b, therapist_b)
+        conn.commit()
+
+    # Re-verify downgrade 0005 -> 0004 safely converts rejected -> inactive even with live rejected row, then re-upgrade 0004 -> 0005
+    cfg = _make_alembic_cfg(admin_dsn)
+    command.downgrade(cfg, "0004_notif_scoped_auth")
+    with psycopg.connect(admin_dsn) as aconn:
+        downgraded_row = aconn.execute(
+            "SELECT status, is_active FROM public.users WHERE id = %s",
+            (unassigned_patient,),
+        ).fetchone()
+        assert downgraded_row == ("inactive", False)
+    command.upgrade(cfg, "head")
+    command.check(cfg)
+
+
+def test_stage2_patient_approval_api_and_rls_in_postgres17():
+    """Verify full Stage 2 HTTP API + PostgreSQL 17 RLS + SECURITY DEFINER workflow under rehab_app_user."""
+    admin_dsn = _plain_psycopg_dsn(_ADMIN_URL)
+    app_pw = secrets.token_hex(16)
+    app_dsn = _reset_and_migrate_postgres(admin_dsn, app_pw)
+    app_sa_url = normalize_database_url(app_dsn)
+
+    admin_uid = uuid.uuid4()
+    pt1_uid = uuid.uuid4()
+    pt2_uid = uuid.uuid4()
+    legacy_active_uid = uuid.uuid4()
+    pw_hash = hash_password("StrongPass123!")
+
+    with psycopg.connect(admin_dsn, autocommit=True) as aconn:
+        for idx, (uid, email, name, role, code) in enumerate(
+            [
+                (admin_uid, "s2_admin@clinic.org", "Stage2 Admin", "admin", None),
+                (pt1_uid, "s2_pt1@clinic.org", "Dr. Stage2 One", "physiotherapist", "CLINIC-PT1"),
+                (pt2_uid, "s2_pt2@clinic.org", "Dr. Stage2 Two", "physiotherapist", "CLINIC-PT2"),
+                (legacy_active_uid, "s2_active@clinic.org", "Active Patient", "patient", None),
+            ]
+        ):
+            aconn.execute(
+                "INSERT INTO public.users (id, email, full_name, name, hashed_password, role, status, is_active, created_at, updated_at) "
+                "VALUES (%s, %s, %s, %s, %s, %s, 'active', true, NOW(), NOW())",
+                (uid, email, name, name, pw_hash, role),
+            )
+            if role == "physiotherapist":
+                aconn.execute(
+                    "INSERT INTO public.therapists (id, user_id, license_number, specialty, clinic_organization, referral_code, is_accepting_patients, created_at, updated_at) "
+                    "VALUES (gen_random_uuid(), %s, %s, 'Orthopedics', 'North Clinic', %s, true, NOW(), NOW())",
+                    (uid, f"S2-LIC-{idx}", code),
+                )
+        aconn.execute(
+            "INSERT INTO public.patients (id, user_id, assigned_therapist_user_id, injury_condition, affected_side, protocol_stage, baseline_rom_degrees, target_rom_degrees, created_at, updated_at) "
+            "VALUES (gen_random_uuid(), %s, %s, 'Knee Rehab', 'left', 'Week 2 Protocol', 90.0, 135.0, NOW(), NOW())",
+            (legacy_active_uid, pt1_uid),
+        )
+
+    orig_engine = pg_manager.engine
+    orig_sf = pg_manager.session_factory
+    orig_connected = pg_manager.is_connected
+
+    pg_manager.init_engine(database_url=app_sa_url)
+    pg_manager.is_connected = True
+    try:
+        app = create_application()
+        client = TestClient(app, raise_server_exceptions=False)
+
+        def _login(email: str, pw: str):
+            res = client.post("/api/v1/auth/login", json={"email": email, "password": pw})
+            assert res.status_code == 200, res.text
+            return {"Authorization": f"Bearer {res.json()['access_token']}"}
+
+        h_adm = _login("s2_admin@clinic.org", "StrongPass123!")
+        h_pt1 = _login("s2_pt1@clinic.org", "StrongPass123!")
+        h_pt2 = _login("s2_pt2@clinic.org", "StrongPass123!")
+        h_active = _login("s2_active@clinic.org", "StrongPass123!")
+        assert client.get("/api/v1/auth/me", headers=h_active).status_code == 200
+
+        # Invalid referral fails cleanly
+        bad_ref = client.post(
+            "/api/v1/auth/register",
+            json={
+                "full_name": "Bad Ref Patient",
+                "email": "s2_badref@clinic.org",
+                "password": "PatientPass123!",
+                "referral_code": "WRONG-999",
+            },
+        )
+        assert bad_ref.status_code == 400
+
+        # Register unassigned patient and referral-matched patient (PT1)
+        reg_unassigned = client.post(
+            "/api/v1/auth/register",
+            json={
+                "full_name": "Unassigned Pending",
+                "email": "s2_unassigned@clinic.org",
+                "password": "PatientPass123!",
+                "injury_condition": "Lower Back",
+            },
+        )
+        assert reg_unassigned.status_code == 201
+        assert reg_unassigned.json()["requires_approval"] is True
+        assert "access_token" not in reg_unassigned.json()
+        assert reg_unassigned.json()["user"]["status"] == "pending"
+        assert reg_unassigned.json()["user"]["is_active"] is False
+        unassigned_uid = reg_unassigned.json()["user"]["id"]
+
+        reg_ref = client.post(
+            "/api/v1/auth/register",
+            json={
+                "full_name": "Referral Pending",
+                "email": "s2_ref@clinic.org",
+                "password": "PatientPass123!",
+                "injury_condition": "Shoulder Cuff",
+                "referral_code": "clinic-pt1",
+            },
+        )
+        assert reg_ref.status_code == 201
+        ref_uid = reg_ref.json()["user"]["id"]
+
+        # Pending patient cannot log in
+        assert (
+            client.post(
+                "/api/v1/auth/login",
+                json={"email": "s2_ref@clinic.org", "password": "PatientPass123!"},
+            ).status_code
+            == 403
+        )
+
+        # Admin sees both pending registrations; PT1 sees only referral; PT2 sees neither
+        adm_list = client.get("/api/v1/admin/registrations", headers=h_adm).json()
+        assert {r["user_id"] for r in adm_list["registrations"]} == {unassigned_uid, ref_uid}
+
+        pt1_list = client.get("/api/v1/therapist/registrations", headers=h_pt1).json()
+        assert [r["user_id"] for r in pt1_list["registrations"]] == [ref_uid]
+        assert pt1_list["referral_code"] == "CLINIC-PT1"
+
+        pt2_list = client.get("/api/v1/therapist/registrations", headers=h_pt2).json()
+        assert pt2_list["registrations"] == []
+
+        # Cross-therapist & clinician/admin target attacks blocked (403 explicit / 404 RLS-hidden)
+        assert client.post(f"/api/v1/therapist/registrations/{unassigned_uid}/approve", headers=h_pt1).status_code in (403, 404)
+        assert client.post(f"/api/v1/therapist/registrations/{ref_uid}/approve", headers=h_pt2).status_code in (403, 404)
+        assert client.post(f"/api/v1/therapist/registrations/{pt2_uid}/reject", headers=h_pt1).status_code in (403, 404)
+        assert client.post(f"/api/v1/therapist/registrations/{admin_uid}/approve", headers=h_pt1).status_code in (403, 404)
+        assert client.post(f"/api/v1/admin/registrations/{pt1_uid}/approve", headers=h_adm).status_code == 403
+
+        # PT1 approves referral patient -> active, assigned to PT1, can log in
+        pt1_app = client.post(f"/api/v1/therapist/registrations/{ref_uid}/approve", headers=h_pt1)
+        assert pt1_app.status_code == 200, pt1_app.text
+        reg_info = pt1_app.json()["registration"]
+        assert reg_info["status"] == "active"
+        assert reg_info["is_active"] is True
+        assert reg_info["approval_reviewed_by_user_id"] == str(pt1_uid)
+        assert reg_info["assigned_therapist_user_id"] == str(pt1_uid)
+        assert reg_info["approval_reviewed_at"] is not None
+
+        h_ref = _login("s2_ref@clinic.org", "PatientPass123!")
+        assert client.get("/api/v1/auth/me", headers=h_ref).status_code == 200
+
+        # Admin assigns unassigned patient -> PT2, then PT2 rejects with reason; rejected login remains blocked
+        assert (
+            client.patch(
+                f"/api/v1/admin/patients/{unassigned_uid}/assign",
+                headers=h_adm,
+                json={"therapist_user_id": str(pt2_uid)},
+            ).status_code
+            == 200
+        )
+        assert [r["user_id"] for r in client.get("/api/v1/therapist/registrations", headers=h_pt2).json()["registrations"]] == [unassigned_uid]
+
+        rej_res = client.post(
+            f"/api/v1/therapist/registrations/{unassigned_uid}/reject",
+            headers=h_pt2,
+            json={"reason": "Out of clinic jurisdiction"},
+        )
+        assert rej_res.status_code == 200, rej_res.text
+        rej_reg = rej_res.json()["registration"]
+        assert rej_reg["status"] == "rejected"
+        assert rej_reg["is_active"] is False
+        assert rej_reg["approval_reviewed_by_user_id"] == str(pt2_uid)
+        assert rej_reg["approval_rejection_reason"] == "Out of clinic jurisdiction"
+
+        rej_login = client.post(
+            "/api/v1/auth/login",
+            json={"email": "s2_unassigned@clinic.org", "password": "PatientPass123!"},
+        )
+        assert rej_login.status_code == 403
+        assert "Out of clinic jurisdiction" in rej_login.json()["message"]
     finally:
         if pg_manager.engine is not None and pg_manager.engine is not orig_engine:
             asyncio.run(pg_manager.engine.dispose())

@@ -21,6 +21,7 @@ class UserStatus(str, Enum):
     ACTIVE = "active"
     INACTIVE = "inactive"
     PENDING = "pending"
+    REJECTED = "rejected"
 
 
 class UserModel(MongoBaseModel):

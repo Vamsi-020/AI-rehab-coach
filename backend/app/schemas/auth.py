@@ -34,6 +34,16 @@ class RegisterRequest(BaseModel):
         default=UserRole.PATIENT,
         description="Public registration only permits 'patient' accounts",
     )
+    injury_condition: Optional[str] = Field(
+        default=None,
+        max_length=255,
+        description="Optional initial injury or rehabilitation reason",
+    )
+    referral_code: Optional[str] = Field(
+        default=None,
+        max_length=32,
+        description="Optional physiotherapist clinic referral code",
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -55,6 +65,22 @@ class RegisterRequest(BaseModel):
     @classmethod
     def strip_name(cls, v: str) -> str:
         return v.strip()
+
+    @field_validator("injury_condition", mode="before")
+    @classmethod
+    def normalize_injury_condition(cls, v: Optional[str]) -> Optional[str]:
+        if isinstance(v, str):
+            cleaned = v.strip()
+            return cleaned or None
+        return v
+
+    @field_validator("referral_code", mode="before")
+    @classmethod
+    def normalize_referral_code(cls, v: Optional[str]) -> Optional[str]:
+        if isinstance(v, str):
+            cleaned = v.strip().upper()
+            return cleaned or None
+        return v
 
 
 class AdminUserCreateRequest(BaseModel):
@@ -147,4 +173,5 @@ class RegisterResponse(BaseModel):
     """Response returned after a successful registration."""
 
     message: str = "Registration successful"
+    requires_approval: bool = False
     user: UserResponse

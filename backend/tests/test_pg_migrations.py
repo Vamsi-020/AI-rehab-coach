@@ -183,6 +183,7 @@ def test_pg_manager_health_and_session_lifecycle(monkeypatch):
 
         # Transactional session commit & rollback
         mock_session = AsyncMock()
+        mock_session.get_bind = MagicMock(return_value=None)
 
         @asynccontextmanager
         async def fake_session_cm():
@@ -387,3 +388,103 @@ def test_windows_uvicorn_uses_selector_event_loop_for_psycopg(monkeypatch):
     monkeypatch.setattr(ula, "asyncio_loop_factory", sentinel)
     configure_windows_selector_event_loop()
     assert ula.asyncio_loop_factory is sentinel
+
+
+def test_stage1_patient_approval_schema_constraints_and_rollback(tmp_path):
+    """Stage 1: verify 0005 status check constraint, audit/scope/referral columns, and downgrade safety."""
+    import uuid
+    from backend.app.models.user import UserStatus
+
+    assert {s.value for s in UserStatus} == {"pending", "active", "inactive", "rejected"}
+
+    sqlite_db = tmp_path / "stage1_approval.db"
+    cfg = _make_alembic_config(sqlite_db)
+    command.upgrade(cfg, "head")
+    command.check(cfg)
+
+    engine = create_engine(f"sqlite:///{sqlite_db.as_posix()}")
+    try:
+        insp = inspect(engine)
+        user_cols = {col["name"] for col in insp.get_columns("users")}
+        patient_cols = {col["name"] for col in insp.get_columns("patients")}
+        therapist_cols = {col["name"] for col in insp.get_columns("therapists")}
+        assert {
+            "approval_reviewed_by_user_id",
+            "approval_reviewed_at",
+            "approval_rejection_reason",
+        }.issubset(user_cols)
+        assert {"requested_therapist_user_id", "clinic_organization"}.issubset(patient_cols)
+        assert "referral_code" in therapist_cols
+
+        # Accept pending, active, inactive, rejected; reject unknown statuses
+        with engine.begin() as conn:
+            for st, is_act in [("pending", False), ("active", True), ("inactive", False), ("rejected", False)]:
+                uid = str(uuid.uuid4())
+                conn.execute(
+                    text(
+                        "INSERT INTO users (id, email, full_name, hashed_password, role, status, is_active, created_at, updated_at) "
+                        "VALUES (:id, :email, 'Test User', '$2b$12$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUVWXYZ01234', 'patient', :st, :act, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+                    ),
+                    {"id": uid, "email": f"{st}@example.com", "st": st, "act": is_act},
+                )
+
+        with pytest.raises(IntegrityError):
+            with engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "INSERT INTO users (id, email, full_name, hashed_password, role, status, is_active, created_at, updated_at) "
+                        "VALUES (:id, 'badstatus@example.com', 'Bad User', '$2b$12$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUVWXYZ01234', 'patient', 'approved', 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+                    ),
+                    {"id": str(uuid.uuid4())},
+                )
+    finally:
+        engine.dispose()
+
+    # Reversible downgrade to 0004 safely converts 'rejected' -> 'inactive' (still disabled), drops Stage 1 columns cleanly,
+    # and re-upgrade restores them with zero drift
+    command.downgrade(cfg, "0004_notif_scoped_auth")
+    engine_0004 = create_engine(f"sqlite:///{sqlite_db.as_posix()}")
+    try:
+        insp_0004 = inspect(engine_0004)
+        assert "approval_reviewed_by_user_id" not in {c["name"] for c in insp_0004.get_columns("users")}
+        assert "requested_therapist_user_id" not in {c["name"] for c in insp_0004.get_columns("patients")}
+        assert "referral_code" not in {c["name"] for c in insp_0004.get_columns("therapists")}
+        with engine_0004.connect() as conn:
+            row = conn.execute(
+                text("SELECT status, is_active FROM users WHERE email = 'rejected@example.com'")
+            ).fetchone()
+            assert row == ("inactive", 0)
+    finally:
+        engine_0004.dispose()
+
+    command.upgrade(cfg, "head")
+    command.check(cfg)
+
+
+def test_exception_handler_and_middleware_redact_postgres_secrets_without_motor(monkeypatch):
+    """Verify global exception handling uses sanitize_postgres_error without importing motor."""
+    from fastapi import FastAPI
+    from backend.app.core import exceptions as exc_mod
+    from backend.app.core import middleware as mw_mod
+
+    assert not hasattr(exc_mod, "sanitize_connection_error")
+    assert not hasattr(mw_mod, "sanitize_connection_error")
+
+    logged_errors = []
+    monkeypatch.setattr(mw_mod.logger, "error", lambda msg, *a, **kw: logged_errors.append(str(msg)))
+
+    test_app = FastAPI()
+    test_app.add_middleware(mw_mod.UnhandledExceptionMiddleware)
+    exc_mod.register_exception_handlers(test_app)
+
+    @test_app.get("/api/v1/test-boom-redaction")
+    async def _boom():
+        raise RuntimeError("psycopg failed for postgresql+psycopg://rehab_app_user:TopSecret99@db.example:5432/postgres")
+
+    test_client = TestClient(test_app, raise_server_exceptions=False)
+    resp = test_client.get("/api/v1/test-boom-redaction")
+    assert resp.status_code == 500
+    assert "TopSecret99" not in resp.text
+    assert logged_errors and "***:***@" in logged_errors[0]
+    assert "TopSecret99" not in logged_errors[0]
+    assert resp.json()["message"] == "An unexpected internal error occurred"

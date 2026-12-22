@@ -94,12 +94,23 @@ async def get_current_user(token: str = Depends(oauth2_scheme)) -> dict:
 async def get_current_active_user(
     current_user: dict = Depends(get_current_user),
 ) -> dict:
-    """Extend ``get_current_user`` by also asserting the account is active.
+    """Extend ``get_current_user`` by requiring status='active' and is_active=True.
 
-    Raises HTTP 403 if the account has been deactivated.
+    Raises HTTP 403 for pending, rejected, inactive, or disabled accounts.
     """
-    user_status = str(current_user.get("status", "active")).strip().lower()
-    if not current_user.get("is_active", True) or user_status in {"inactive", "disabled", "suspended"}:
+    user_status = str(current_user.get("status", "")).strip().lower()
+    is_active = bool(current_user.get("is_active", False))
+    if user_status == "pending":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Account is pending clinical approval",
+        )
+    if user_status == "rejected":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Account registration was rejected",
+        )
+    if not is_active or user_status != "active":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Account is disabled",

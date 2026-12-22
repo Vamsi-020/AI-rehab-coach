@@ -43,7 +43,11 @@ async def register(payload: RegisterRequest) -> RegisterResponse:
     - Returns a safe user representation (no password fields).
     """
     user = await register_user(payload)
-    return RegisterResponse(message="Registration successful", user=user)
+    return RegisterResponse(
+        message="Registration submitted and pending clinical approval.",
+        requires_approval=True,
+        user=user,
+    )
 
 
 @router.post(
@@ -66,7 +70,11 @@ async def admin_create_user(
         payload=payload,
         created_by_admin_id=str(current_admin["_id"]),
     )
-    return RegisterResponse(message="Account provisioned successfully", user=user)
+    return RegisterResponse(
+        message="Account provisioned successfully",
+        requires_approval=False,
+        user=user,
+    )
 
 
 @router.post(

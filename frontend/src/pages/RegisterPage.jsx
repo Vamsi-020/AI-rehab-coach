@@ -4,11 +4,19 @@ import {
   ArrowRightIcon,
   UserIcon,
   AlertCircleIcon,
+  CheckCircleIcon,
 } from '../components/common/Icons';
 import Button from '../components/common/Button';
 import PasswordInput from '../components/auth/PasswordInput';
 import { useAuth } from '../context/AuthContext';
 import { validateRegistrationFields } from '../utils/authValidation';
+
+const CONDITION_LABELS = {
+  knee_rehab: 'Knee Rehabilitation (ACL/Meniscus/Post-Op)',
+  shoulder_mobility: 'Shoulder Mobility & Rotator Cuff',
+  lumbar_spine: 'Spine & Lower Back Stability',
+  ankle_gait: 'Ankle & Balance Recovery',
+};
 
 const RegisterPage = ({ onNavigate }) => {
   const { register } = useAuth();
@@ -22,6 +30,7 @@ const RegisterPage = ({ onNavigate }) => {
   });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [submittedRegistration, setSubmittedRegistration] = useState(null);
 
   const handleChange = (field) => (e) => {
     setFormData((prev) => ({ ...prev, [field]: e.target.value }));
@@ -41,14 +50,90 @@ const RegisterPage = ({ onNavigate }) => {
     setError('');
     setLoading(true);
     try {
-      await register(formData.fullName.trim(), formData.email.trim(), formData.password);
-      onNavigate('patient-dashboard');
+      const referralCode = formData.therapistCode.trim().toUpperCase();
+      const res = await register(formData.fullName.trim(), formData.email.trim(), formData.password, {
+        injury_condition: CONDITION_LABELS[formData.conditionType] || 'General Physical Rehabilitation',
+        ...(referralCode ? { referral_code: referralCode } : {}),
+      });
+      setSubmittedRegistration({
+        message: res?.message || 'Registration submitted and pending clinical approval.',
+        user: res?.user || { email: formData.email.trim(), full_name: formData.fullName.trim() },
+        usedReferralCode: Boolean(referralCode),
+      });
     } catch (err) {
       setError(err.message || 'Registration failed. Please try again.');
     } finally {
       setLoading(false);
     }
   };
+
+  if (submittedRegistration) {
+    return (
+      <div className="auth-page-container">
+        <div className="auth-card auth-card-register" data-testid="registration-pending-confirmation">
+          <div className="auth-header">
+            <div
+              className="auth-logo-mark"
+              style={{ background: 'var(--success-bg, rgba(16, 185, 129, 0.12))', color: 'var(--success-dark, #047857)' }}
+            >
+              <CheckCircleIcon size={24} />
+            </div>
+            <div className="auth-selected-role-indicator" data-role="patient">
+              <UserIcon size={14} />
+              <span>Pending Clinical Approval</span>
+            </div>
+            <h2>Registration Submitted</h2>
+            <p>{submittedRegistration.message}</p>
+          </div>
+
+          <div
+            style={{
+              padding: '14px 16px',
+              borderRadius: 'var(--radius-md)',
+              background: 'var(--bg-subtle, #f8fafc)',
+              border: '1px solid var(--border-subtle, #e2e8f0)',
+              marginBottom: 20,
+              fontSize: '0.9rem',
+              color: 'var(--text-body)',
+              lineHeight: 1.55,
+            }}
+          >
+            <p style={{ margin: '0 0 8px' }}>
+              <strong>Account:</strong> {submittedRegistration.user?.full_name} ({submittedRegistration.user?.email})
+            </p>
+            <p style={{ margin: 0 }}>
+              {submittedRegistration.usedReferralCode
+                ? 'Your referral code linked this request to your physiotherapist for verification. You will be able to sign in as soon as your clinician or a clinic administrator approves your account.'
+                : 'Your registration is in the clinic administrator review queue for physiotherapist assignment and approval. You will be able to sign in once approved.'}
+            </p>
+          </div>
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <Button
+              type="button"
+              variant="primary"
+              size="lg"
+              fullWidth
+              icon={ArrowRightIcon}
+              iconPosition="right"
+              onClick={() => onNavigate('login', { role: 'patient' })}
+            >
+              Go to Patient Sign In
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="md"
+              fullWidth
+              onClick={() => onNavigate('landing')}
+            >
+              Back to Home
+            </Button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="auth-page-container">
@@ -186,7 +271,7 @@ const RegisterPage = ({ onNavigate }) => {
         </form>
 
         <div className="auth-demo-banner">
-          <strong>Patient Enrollment:</strong> Public registration creates verified Patient accounts and signs you in automatically.
+          <strong>Clinical Approval Required:</strong> Patient registrations require verification by a clinic administrator or your referred physiotherapist before sign-in is enabled.
         </div>
 
         <div className="auth-footer-links">

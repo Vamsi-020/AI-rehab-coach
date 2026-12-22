@@ -149,6 +149,7 @@ class PgTestEnv:
         license_number: str = "PT-1001",
         specialty: str = "Orthopedic & Sports Physical Therapy",
         clinic_organization: str = "AI Rehab Clinic",
+        referral_code: Optional[str] = None,
         is_accepting_patients: bool = True,
         profile_id: Optional[uuid.UUID] = None,
     ) -> TherapistORM:
@@ -159,6 +160,7 @@ class PgTestEnv:
             license_number=license_number,
             specialty=specialty,
             clinic_organization=clinic_organization,
+            referral_code=referral_code,
             is_accepting_patients=is_accepting_patients,
             created_at=now,
             updated_at=now,

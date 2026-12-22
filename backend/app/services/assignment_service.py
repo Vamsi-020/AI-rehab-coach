@@ -332,6 +332,8 @@ async def _load_roster_and_recent_sessions(
         user_row = (
             await db.execute(select(UserORM).where(UserORM.id == p_row.user_id))
         ).scalar_one_or_none()
+        if user_row is not None and str(user_row.status or "active").strip().lower() in {"pending", "rejected"}:
+            continue
 
         session_rows = (
             await db.execute(
@@ -785,7 +787,7 @@ async def add_patient_clinical_note(
     clean_note = payload.note.strip()
     if len(clean_note) < 2:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Clinical note must contain at least 2 characters.",
         )
 
@@ -824,7 +826,7 @@ async def create_prescription(therapist_user_id: str, payload: AssignmentCreateR
     """Prescribe a new exercise routine to an assigned patient."""
     if payload.start_date and payload.end_date and payload.end_date < payload.start_date:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="End date must be on or after the prescription start date.",
         )
 
@@ -970,7 +972,7 @@ async def update_prescription(
         effective_end = payload.end_date if payload.end_date else asgn.end_date
         if effective_start and effective_end and effective_end < effective_start:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="End date must be on or after the prescription start date.",
             )
 

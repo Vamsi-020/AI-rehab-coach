@@ -25,6 +25,7 @@ from backend.tests.pg_test_utils import make_auth_headers, use_pg_test_db
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _ALEMBIC_INI = _REPO_ROOT / "backend" / "alembic.ini"
 _MIGRATION_0003 = _REPO_ROOT / "backend" / "alembic" / "versions" / "0003_runtime_role_and_rls_policies.py"
+_MIGRATION_0005 = _REPO_ROOT / "backend" / "alembic" / "versions" / "0005_patient_approval_workflow.py"
 
 app = create_application()
 client = TestClient(app, raise_server_exceptions=False)
@@ -395,3 +396,34 @@ def test_savepoint_preserves_transaction_and_recovers_on_integrity_error():
             assert s2.id == s1.id
 
         db.run(_run())
+
+
+def test_migration_0005_patient_approval_rls_and_security_definer_guards():
+    """Stage 1: verify 0005 SECURITY DEFINER functions, scoping guards, search_path, and privilege grants."""
+    sql_src = _MIGRATION_0005.read_text(encoding="utf-8")
+
+    # Registration helper forces least-privilege patient/pending/inactive state regardless of input
+    assert "CREATE OR REPLACE FUNCTION app_private.register_patient_for_approval(" in sql_src
+    assert "'patient', 'pending', false" in sql_src
+    assert "v_req_therapist_uid" in sql_src
+
+    # Clinician review scope helper prevents unassigned or cross-clinic registration access
+    assert "CREATE OR REPLACE FUNCTION app_private.can_clinician_review_patient(p_patient_user_id uuid)" in sql_src
+    assert "p.assigned_therapist_user_id = app_private.current_user_id()" in sql_src
+    assert "p.requested_therapist_user_id = app_private.current_user_id()" in sql_src
+
+    # Scoped approval/rejection helper enforces auth, patient-only target, pending-only state, and row lock
+    assert "CREATE OR REPLACE FUNCTION app_private.review_patient_registration(" in sql_src
+    assert "IF v_caller IS NULL THEN" in sql_src
+    assert "IF v_target_role <> 'patient' THEN" in sql_src
+    assert "IF v_target_status <> 'pending' THEN" in sql_src
+    assert "FOR UPDATE;" in sql_src
+    assert "approval_reviewed_by_user_id = v_caller" in sql_src
+
+    # RLS SELECT updates + safe SECURITY DEFINER search_path & execution grants
+    assert "CREATE POLICY users_select_policy ON public.users" in sql_src
+    assert "CREATE POLICY patients_select_policy ON public.patients" in sql_src
+    assert "SET search_path = public, pg_temp" in sql_src
+    assert "REVOKE ALL ON ALL FUNCTIONS IN SCHEMA app_private FROM PUBLIC" in sql_src
+    assert "GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA app_private TO rehab_app_user" in sql_src
+    assert "PASSWORD '" not in sql_src

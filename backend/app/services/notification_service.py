@@ -81,7 +81,7 @@ def _category_sql_filter(category: Optional[str]):
         return None
     if normalized not in VALID_FILTER_CATEGORIES:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"Invalid notification category '{category}'. Expected one of: {', '.join(sorted(VALID_FILTER_CATEGORIES))}.",
         )
     matching_types = get_types_for_category(normalized)

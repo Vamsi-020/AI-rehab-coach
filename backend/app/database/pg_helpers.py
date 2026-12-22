@@ -193,13 +193,17 @@ async def resolve_jwt_user_dict(db: AsyncSession, identifier: str) -> Optional[D
     if await has_pg_private_function(db, "get_jwt_user_profile"):
         uid = parse_uuid(clean)
         legacy = clean.lower() if (uid is None and is_legacy_mongo_id(clean)) else None
+        has_approval_schema = await has_pg_private_function(db, "register_patient_for_approval")
+        cols = (
+            "id, email, full_name, name, role, status, is_active, "
+            "avatar_url, password_changed_at, approval_rejection_reason, created_at, updated_at"
+            if has_approval_schema
+            else "id, email, full_name, name, role, status, is_active, "
+            "avatar_url, password_changed_at, created_at, updated_at"
+        )
         row = (
             await db.execute(
-                text(
-                    "SELECT id, email, full_name, name, role, status, is_active, "
-                    "avatar_url, password_changed_at, created_at, updated_at "
-                    "FROM app_private.get_jwt_user_profile(:p_id, :p_legacy)"
-                ),
+                text(f"SELECT {cols} FROM app_private.get_jwt_user_profile(:p_id, :p_legacy)"),
                 {"p_id": uid, "p_legacy": legacy},
             )
         ).mappings().first()
@@ -218,6 +222,7 @@ async def resolve_jwt_user_dict(db: AsyncSession, identifier: str) -> Optional[D
             "is_active": bool(row["is_active"]),
             "avatar_url": row["avatar_url"],
             "password_changed_at": ensure_aware_utc(row["password_changed_at"]),
+            "approval_rejection_reason": row.get("approval_rejection_reason"),
             "created_at": ensure_aware_utc(row["created_at"]),
             "updated_at": ensure_aware_utc(row["updated_at"]),
         }

@@ -304,10 +304,10 @@ def _resolve_status_fields(
 ) -> Dict[str, Any]:
     """Validate and resolve consistent is_active/status update pairs."""
     if is_active is not None and user_status is not None:
-        if is_active and user_status == UserStatus.INACTIVE:
+        if is_active and user_status != UserStatus.ACTIVE:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Conflicting account status: is_active cannot be true when status is inactive.",
+                detail=f"Conflicting account status: is_active cannot be true when status is {user_status.value}.",
             )
         if not is_active and user_status == UserStatus.ACTIVE:
             raise HTTPException(
@@ -524,6 +524,7 @@ async def list_therapists(search: Optional[str] = None) -> AdminTherapistListRes
                     license_number=t_row.license_number if t_row else None,
                     specialty=t_row.specialty if t_row else None,
                     clinic_organization=t_row.clinic_organization if t_row else None,
+                    referral_code=t_row.referral_code if t_row else None,
                     is_accepting_patients=bool(t_row.is_accepting_patients) if t_row else True,
                     assigned_patients_count=assigned_count,
                     created_at=ensure_aware_utc(c.created_at),
@@ -588,10 +589,13 @@ async def assign_patient_to_therapist(
                     detail="Target account does not have the 'patient' role.",
                 )
 
-            if not patient_user.is_active or str(patient_user.status or "active").lower() == "inactive":
+            patient_status = str(patient_user.status or "active").strip().lower()
+            if patient_status in {"inactive", "rejected", "disabled", "suspended"} or (
+                patient_status != UserStatus.PENDING.value and not patient_user.is_active
+            ):
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Cannot assign an inactive patient account.",
+                    detail="Cannot assign an inactive or rejected patient account.",
                 )
 
             therapist_user = await resolve_user_orm(db, t_input)
@@ -683,20 +687,25 @@ async def assign_patient_to_therapist(
 
             try:
                 stamp_key = now.isoformat()
-                await notification_service.create_notification(
-                    recipient_user_id=str(patient_user.id),
-                    notification_type=NotificationType.PATIENT_ASSIGNED,
-                    title=f"Physiotherapist Assigned — {t_name}",
-                    message=f"You have been assigned to {t_name} for your rehabilitation care.",
-                    action_url="#patient-dashboard",
-                    event_key=f"care-team:{patient_user.id}:{therapist_user.id}:patient:{stamp_key}",
-                    session=db,
-                )
+                if str(patient_user.status or "").strip().lower() == UserStatus.ACTIVE.value and patient_user.is_active:
+                    await notification_service.create_notification(
+                        recipient_user_id=str(patient_user.id),
+                        notification_type=NotificationType.PATIENT_ASSIGNED,
+                        title=f"Physiotherapist Assigned — {t_name}",
+                        message=f"You have been assigned to {t_name} for your rehabilitation care.",
+                        action_url="#patient-dashboard",
+                        event_key=f"care-team:{patient_user.id}:{therapist_user.id}:patient:{stamp_key}",
+                        session=db,
+                    )
                 await notification_service.create_notification(
                     recipient_user_id=str(therapist_user.id),
                     notification_type=NotificationType.PATIENT_ASSIGNED,
                     title=f"New Patient Assigned — {p_name}",
-                    message=f"{p_name} has been added to your physiotherapy caseload.",
+                    message=(
+                        f"{p_name} has been assigned to you for registration review."
+                        if str(patient_user.status or "").strip().lower() == UserStatus.PENDING.value
+                        else f"{p_name} has been added to your physiotherapy caseload."
+                    ),
                     action_url="#physio-dashboard",
                     event_key=f"care-team:{patient_user.id}:{therapist_user.id}:therapist:{stamp_key}",
                     session=db,
@@ -1101,6 +1110,21 @@ async def update_therapist_account(
             profile_updates["specialty"] = payload.specialty
         if payload.clinic_organization is not None:
             profile_updates["clinic_organization"] = payload.clinic_organization or "AI Rehab Clinic"
+        if payload.referral_code is not None:
+            dup_ref = (
+                await db.execute(
+                    select(TherapistORM).where(
+                        func.upper(func.trim(TherapistORM.referral_code)) == payload.referral_code,
+                        TherapistORM.user_id != clinician_user.id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if dup_ref is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="That physiotherapist referral code is already assigned to another clinician.",
+                )
+            profile_updates["referral_code"] = payload.referral_code
         if payload.is_accepting_patients is not None:
             profile_updates["is_accepting_patients"] = payload.is_accepting_patients
 
@@ -1133,6 +1157,7 @@ async def update_therapist_account(
                     license_number=profile_updates.get("license_number") or "Pending Verification",
                     specialty=profile_updates.get("specialty") or "Orthopedic & Sports Physical Therapy",
                     clinic_organization=profile_updates.get("clinic_organization") or "AI Rehab Clinic",
+                    referral_code=profile_updates.get("referral_code"),
                     is_accepting_patients=profile_updates.get("is_accepting_patients", True),
                     created_at=now,
                     updated_at=now,
@@ -1167,6 +1192,7 @@ async def update_therapist_account(
             license_number=therapist_row.license_number if therapist_row else None,
             specialty=therapist_row.specialty if therapist_row else None,
             clinic_organization=therapist_row.clinic_organization if therapist_row else None,
+            referral_code=therapist_row.referral_code if therapist_row else None,
             is_accepting_patients=bool(therapist_row.is_accepting_patients) if therapist_row else True,
             assigned_patients_count=assigned_count,
             created_at=ensure_aware_utc(clinician_user.created_at),

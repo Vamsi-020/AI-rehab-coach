@@ -13,7 +13,7 @@ Provides:
 """
 
 from typing import Optional
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Body, Depends, Query, status
 
 from backend.app.core.dependencies import require_admin_user
 from backend.app.models.user import UserRole
@@ -40,8 +40,14 @@ from backend.app.schemas.exercise import (
     AdminExerciseUpdateRequest,
     ExerciseResponse,
 )
+from backend.app.schemas.patient_approval import (
+    PatientApprovalDecisionResponse,
+    PatientApproveRequest,
+    PatientRegistrationListResponse,
+    PatientRejectRequest,
+)
 from backend.app.schemas.progress import AnalyticsPeriod
-from backend.app.services import admin_service, exercise_service
+from backend.app.services import admin_service, exercise_service, patient_approval_service
 
 router = APIRouter(prefix="/admin", tags=["Administrator Portal"])
 
@@ -290,3 +296,69 @@ async def patch_admin_exercise_status(
 ) -> ExerciseResponse:
     """Explicitly activate or deactivate an exercise while preserving historical prescriptions & sessions."""
     return await exercise_service.update_exercise_status_admin(exercise_id=exercise_id, payload=payload)
+
+
+@router.get(
+    "/registrations",
+    response_model=PatientRegistrationListResponse,
+    status_code=status.HTTP_200_OK,
+    summary="List Pending Patient Registrations",
+)
+async def list_admin_patient_registrations(
+    status_filter: str = Query(
+        default="pending",
+        description="Filter registrations by status: pending | active | inactive | rejected | all",
+    ),
+    unassigned_only: bool = Query(
+        default=False,
+        description="When true, return only registrations without an assigned physiotherapist",
+    ),
+    search: Optional[str] = Query(default=None, description="Search by patient name or email"),
+    current_admin: dict = Depends(require_admin_user),
+) -> PatientRegistrationListResponse:
+    """Return minimal patient registration details clinic-wide for Admin triage."""
+    return await patient_approval_service.list_admin_registrations(
+        status_filter=status_filter,
+        search=search,
+        unassigned_only=unassigned_only,
+    )
+
+
+@router.post(
+    "/registrations/{patient_id}/approve",
+    response_model=PatientApprovalDecisionResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Approve Pending Patient Registration (Admin)",
+)
+async def approve_patient_registration_admin(
+    patient_id: str,
+    payload: Optional[PatientApproveRequest] = Body(default=None),
+    current_admin: dict = Depends(require_admin_user),
+) -> PatientApprovalDecisionResponse:
+    """Approve a pending patient registration and optionally assign a physiotherapist."""
+    return await patient_approval_service.review_patient_registration(
+        patient_id=patient_id,
+        decision="approve",
+        actor_user=current_admin,
+        assign_therapist_id=payload.therapist_user_id if payload else None,
+    )
+
+
+@router.post(
+    "/registrations/{patient_id}/reject",
+    response_model=PatientApprovalDecisionResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Reject Pending Patient Registration (Admin)",
+)
+async def reject_patient_registration_admin(
+    patient_id: str,
+    payload: Optional[PatientRejectRequest] = Body(default=None),
+    current_admin: dict = Depends(require_admin_user),
+) -> PatientApprovalDecisionResponse:
+    """Reject a pending patient registration and record reviewer audit details."""
+    return await patient_approval_service.review_patient_registration(
+        patient_id=patient_id,
+        decision="reject",
+        actor_user=current_admin,
+        reason=payload.reason if payload else None,
+    )

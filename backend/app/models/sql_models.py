@@ -32,10 +32,11 @@ class UserORM(TimestampMixin, Base):
             name="valid_user_role",
         ),
         CheckConstraint(
-            "status IN ('active', 'inactive', 'pending')",
+            "status IN ('active', 'inactive', 'pending', 'rejected')",
             name="valid_user_status",
         ),
         Index("ix_users_role", "role"),
+        Index("ix_users_status", "status"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -48,6 +49,13 @@ class UserORM(TimestampMixin, Base):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     avatar_url: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     password_changed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    approval_reviewed_by_user_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    approval_reviewed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    approval_rejection_reason: Mapped[Optional[str]] = mapped_column(String(400), nullable=True)
     legacy_mongo_id: Mapped[Optional[str]] = mapped_column(String(24), unique=True, nullable=True)
 
     patient_profile: Mapped[Optional["PatientORM"]] = relationship(
@@ -74,6 +82,7 @@ class PatientORM(TimestampMixin, Base):
             name="valid_patient_affected_side",
         ),
         Index("ix_patients_assigned_therapist_user_id", "assigned_therapist_user_id"),
+        Index("ix_patients_requested_therapist_user_id", "requested_therapist_user_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -88,6 +97,12 @@ class PatientORM(TimestampMixin, Base):
         ForeignKey("users.id", ondelete="SET NULL"),
         nullable=True,
     )
+    requested_therapist_user_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    clinic_organization: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     injury_condition: Mapped[str] = mapped_column(String(255), nullable=False)
     affected_side: Mapped[str] = mapped_column(String(32), default="right", nullable=False)
     protocol_stage: Mapped[str] = mapped_column(String(120), default="Week 1 Protocol", nullable=False)
@@ -124,6 +139,7 @@ class TherapistORM(TimestampMixin, Base):
     )
     clinic_organization: Mapped[str] = mapped_column(String(255), nullable=False)
     contact_phone: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    referral_code: Mapped[Optional[str]] = mapped_column(String(32), unique=True, nullable=True)
     is_accepting_patients: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     legacy_mongo_id: Mapped[Optional[str]] = mapped_column(String(24), unique=True, nullable=True)
 

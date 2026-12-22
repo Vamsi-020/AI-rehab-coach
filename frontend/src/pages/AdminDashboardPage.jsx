@@ -28,6 +28,7 @@ import AppointmentScheduler from '../components/appointments/AppointmentSchedule
 import AdminBillingPanel from '../components/billing/AdminBillingPanel';
 import ClinicSettingsPanel from '../components/admin/ClinicSettingsPanel';
 import AdminReportsPanel from '../components/reports/AdminReportsPanel';
+import RegistrationApprovalPanel from '../components/registrations/RegistrationApprovalPanel';
 import { useAuth } from '../context/AuthContext';
 import {
   assignPatientToTherapist,
@@ -38,6 +39,7 @@ import {
   getAdminExercises,
   getAdminOverview,
   getAdminPatients,
+  getAdminRegistrations,
   getAdminSessions,
   getAdminTherapists,
   getAdminUsers,
@@ -96,6 +98,7 @@ const AdminDashboardPage = ({ onNavigate, initialTab = 'overview' }) => {
     inactive_count: 0,
   });
   const [clinicSettings, setClinicSettings] = useState(null);
+  const [pendingRegistrationsCount, setPendingRegistrationsCount] = useState(0);
   const [usersData, setUsersData] = useState({ users: [], total: 0, page: 1, page_size: 10 });
 
   // Filters & pagination
@@ -150,7 +153,7 @@ const AdminDashboardPage = ({ onNavigate, initialTab = 'overview' }) => {
   };
 
   const loadCoreAdminData = useCallback(async () => {
-    const [ovRes, actRes, patRes, therRes, anRes, sessRes, exRes, clinicRes] = await Promise.all([
+    const [ovRes, actRes, patRes, therRes, anRes, sessRes, exRes, clinicRes, pendingRegRes] = await Promise.all([
       getAdminOverview(),
       getAdminActivity(20),
       getAdminPatients(),
@@ -159,6 +162,7 @@ const AdminDashboardPage = ({ onNavigate, initialTab = 'overview' }) => {
       getAdminSessions({ statusFilter: sessionStatusFilter || null, limit: 60 }).catch(() => null),
       getAdminExercises().catch(() => null),
       getAdminClinicSettings().catch(() => null),
+      getAdminRegistrations({ statusFilter: 'pending' }).catch(() => null),
     ]);
     setOverview(ovRes);
     setActivities(actRes?.activities || []);
@@ -171,6 +175,9 @@ const AdminDashboardPage = ({ onNavigate, initialTab = 'overview' }) => {
     }
     if (clinicRes) {
       setClinicSettings(clinicRes);
+    }
+    if (pendingRegRes) {
+      setPendingRegistrationsCount(Number(pendingRegRes.total ?? pendingRegRes.registrations?.length ?? 0));
     }
   }, [analyticsPeriod, sessionStatusFilter]);
 
@@ -336,6 +343,9 @@ const AdminDashboardPage = ({ onNavigate, initialTab = 'overview' }) => {
         ...(form.specialty.trim() ? { specialty: form.specialty.trim() } : {}),
         clinic_organization: form.clinic_organization.trim(),
         license_number: form.license_number.trim(),
+        ...(form.referral_code && form.referral_code.trim()
+          ? { referral_code: form.referral_code.trim().toUpperCase() }
+          : {}),
         is_accepting_patients: Boolean(form.is_accepting_patients),
       });
       setEditTherapistModal(null);
@@ -548,6 +558,7 @@ const AdminDashboardPage = ({ onNavigate, initialTab = 'overview' }) => {
 
   const tabs = [
     { id: 'overview', label: 'Overview & Activity' },
+    { id: 'registrations', label: 'Pending Approvals', count: pendingRegistrationsCount },
     { id: 'analytics', label: 'Clinic Analytics' },
     { id: 'patients', label: 'Patients & Assignments', count: patients.length },
     { id: 'therapists', label: 'Physiotherapists', count: therapists.length },
@@ -855,6 +866,15 @@ const AdminDashboardPage = ({ onNavigate, initialTab = 'overview' }) => {
                           size="sm"
                           fullWidth
                           icon={UserIcon}
+                          onClick={() => setActiveTab('registrations')}
+                        >
+                          Review Pending Approvals ({pendingRegistrationsCount})
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          fullWidth
+                          icon={UserIcon}
                           onClick={() => setActiveTab('patients')}
                         >
                           Assign Patients ({overview.unassigned_patients} unassigned)
@@ -908,7 +928,17 @@ const AdminDashboardPage = ({ onNavigate, initialTab = 'overview' }) => {
               </div>
             )}
 
-            {/* Tab 1b: Clinic Rehabilitation Analytics */}
+            {/* Tab 1b: Patient Registration Approvals */}
+            {activeTab === 'registrations' && (
+              <RegistrationApprovalPanel
+                roleMode="admin"
+                onAssignPatient={openAssignModal}
+                onChanged={() => Promise.all([loadCoreAdminData(), loadUsersList()])}
+                onToast={showToast}
+              />
+            )}
+
+            {/* Tab 1c: Clinic Rehabilitation Analytics */}
             {activeTab === 'analytics' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
                 <Card
@@ -1144,8 +1174,22 @@ const AdminDashboardPage = ({ onNavigate, initialTab = 'overview' }) => {
                                 </span>
                               </td>
                               <td>
-                                <span className={`badge ${p.is_active ? 'badge-success' : 'badge-danger'}`}>
-                                  {p.is_active ? 'Active' : 'Inactive'}
+                                <span
+                                  className={`badge ${
+                                    p.status === 'pending'
+                                      ? 'badge-warning'
+                                      : p.status === 'rejected' || !p.is_active
+                                      ? 'badge-danger'
+                                      : 'badge-success'
+                                  }`}
+                                >
+                                  {p.status === 'pending'
+                                    ? 'Pending Approval'
+                                    : p.status === 'rejected'
+                                    ? 'Rejected'
+                                    : p.is_active
+                                    ? 'Active'
+                                    : 'Inactive'}
                                 </span>
                               </td>
                               <td>
@@ -1170,7 +1214,7 @@ const AdminDashboardPage = ({ onNavigate, initialTab = 'overview' }) => {
                                   <Button
                                     variant="secondary"
                                     size="sm"
-                                    disabled={!p.is_active || activeTherapists.length === 0}
+                                    disabled={(!p.is_active && p.status !== 'pending') || activeTherapists.length === 0}
                                     onClick={() => openAssignModal(p)}
                                   >
                                     {p.assigned_therapist_id ? 'Reassign' : 'Assign'}
@@ -1265,6 +1309,7 @@ const AdminDashboardPage = ({ onNavigate, initialTab = 'overview' }) => {
                               <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
                                 {t.clinic_organization || 'Clinic Profile Pending'}
                                 {t.license_number ? ` • Lic: ${t.license_number}` : ''}
+                                {t.referral_code ? ` • Ref: ${t.referral_code}` : ''}
                               </div>
                             </td>
                             <td>

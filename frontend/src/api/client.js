@@ -92,8 +92,16 @@ async function apiFetch(path, options = {}) {
     if (response.status === 401 && path !== '/auth/login' && typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('auth:unauthorized'));
     }
-    // FastAPI returns { "detail": "..." } or { "message": "..." } for errors
+    // FastAPI returns { "detail": "..." } or { "message": "...", "details": [...] } for errors
+    const validationDetail =
+      body &&
+      body.message === 'Request validation failed' &&
+      Array.isArray(body.details) &&
+      body.details[0]?.msg
+        ? body.details[0].msg
+        : null;
     const message =
+      validationDetail ||
       (body && (body.detail || body.message)) ||
       `Request failed with status ${response.status}`;
     const err = new Error(message);
@@ -178,13 +186,34 @@ export async function login(email, password) {
 }
 
 /**
- * Register a new user account.
- * @returns {{ message: string, user: object }}
+ * Register a new patient user account (pending clinical approval).
+ * @param {string} full_name
+ * @param {string} email
+ * @param {string} password
+ * @param {string|object} [roleOrOptions='patient']
+ * @param {object} [extraOptions={}]
+ * @returns {Promise<{ message: string, requires_approval?: boolean, user: object }>}
  */
-export async function register(full_name, email, password, role = 'patient') {
+export async function register(full_name, email, password, roleOrOptions = 'patient', extraOptions = {}) {
+  const opts =
+    typeof roleOrOptions === 'object' && roleOrOptions !== null
+      ? roleOrOptions
+      : { role: roleOrOptions || 'patient', ...(extraOptions || {}) };
+  const payload = {
+    full_name,
+    email,
+    password,
+    role: opts.role || 'patient',
+  };
+  if (opts.injury_condition && String(opts.injury_condition).trim()) {
+    payload.injury_condition = String(opts.injury_condition).trim();
+  }
+  if (opts.referral_code && String(opts.referral_code).trim()) {
+    payload.referral_code = String(opts.referral_code).trim().toUpperCase();
+  }
   return apiFetch('/auth/register', {
     method: 'POST',
-    body: JSON.stringify({ full_name, email, password, role }),
+    body: JSON.stringify(payload),
   });
 }
 
@@ -654,6 +683,95 @@ export async function updateAdminTherapist(therapistId, payload) {
   return apiFetch(`/admin/therapists/${encodeURIComponent(therapistId)}`, {
     method: 'PATCH',
     body: JSON.stringify(payload),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Stage 3 — Patient Registration Approval Queue (Admin & Physiotherapist)
+// ---------------------------------------------------------------------------
+
+/**
+ * List patient registrations clinic-wide for Admin triage.
+ * @param {{ statusFilter?: string, unassignedOnly?: boolean, search?: string|null }} [opts]
+ * @returns {Promise<{ registrations: object[], total: number }>}
+ */
+export async function getAdminRegistrations({
+  statusFilter = 'pending',
+  unassignedOnly = false,
+  search = null,
+} = {}) {
+  const params = new URLSearchParams();
+  if (statusFilter) params.set('status_filter', statusFilter);
+  if (unassignedOnly) params.set('unassigned_only', 'true');
+  if (search && search.trim()) params.set('search', search.trim());
+  const qs = params.toString();
+  return apiFetch(qs ? `/admin/registrations?${qs}` : '/admin/registrations');
+}
+
+/**
+ * Approve a pending patient registration (Admin).
+ * @param {string} patientId
+ * @param {{ therapist_user_id?: string }|null} [payload=null]
+ * @returns {Promise<{ message: string, registration: object }>}
+ */
+export async function approveAdminRegistration(patientId, payload = null) {
+  return apiFetch(`/admin/registrations/${encodeURIComponent(patientId)}/approve`, {
+    method: 'POST',
+    body: JSON.stringify(payload || {}),
+  });
+}
+
+/**
+ * Reject a pending patient registration (Admin).
+ * @param {string} patientId
+ * @param {string|null} [reason=null]
+ * @returns {Promise<{ message: string, registration: object }>}
+ */
+export async function rejectAdminRegistration(patientId, reason = null) {
+  return apiFetch(`/admin/registrations/${encodeURIComponent(patientId)}/reject`, {
+    method: 'POST',
+    body: JSON.stringify(reason && reason.trim() ? { reason: reason.trim() } : {}),
+  });
+}
+
+/**
+ * List scoped patient registrations for the authenticated physiotherapist.
+ * @param {{ statusFilter?: string, search?: string|null }} [opts]
+ * @returns {Promise<{ registrations: object[], total: number, referral_code?: string|null }>}
+ */
+export async function getTherapistRegistrations({
+  statusFilter = 'pending',
+  search = null,
+} = {}) {
+  const params = new URLSearchParams();
+  if (statusFilter) params.set('status_filter', statusFilter);
+  if (search && search.trim()) params.set('search', search.trim());
+  const qs = params.toString();
+  return apiFetch(qs ? `/therapist/registrations?${qs}` : '/therapist/registrations');
+}
+
+/**
+ * Approve an authorized pending patient registration (Physiotherapist).
+ * @param {string} patientId
+ * @returns {Promise<{ message: string, registration: object }>}
+ */
+export async function approveTherapistRegistration(patientId) {
+  return apiFetch(`/therapist/registrations/${encodeURIComponent(patientId)}/approve`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+/**
+ * Reject an authorized pending patient registration (Physiotherapist).
+ * @param {string} patientId
+ * @param {string|null} [reason=null]
+ * @returns {Promise<{ message: string, registration: object }>}
+ */
+export async function rejectTherapistRegistration(patientId, reason = null) {
+  return apiFetch(`/therapist/registrations/${encodeURIComponent(patientId)}/reject`, {
+    method: 'POST',
+    body: JSON.stringify(reason && reason.trim() ? { reason: reason.trim() } : {}),
   });
 }
 

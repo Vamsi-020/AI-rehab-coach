@@ -360,6 +360,7 @@ export const AdminEditTherapistModal = ({
     specialty: therapist?.specialty || '',
     clinic_organization: therapist?.clinic_organization || '',
     license_number: therapist?.license_number || '',
+    referral_code: therapist?.referral_code || '',
     is_accepting_patients: therapist?.is_accepting_patients ?? true,
   });
 
@@ -443,6 +444,20 @@ export const AdminEditTherapistModal = ({
             value={form.license_number}
             onChange={(e) => setForm((f) => ({ ...f, license_number: e.target.value }))}
             placeholder="e.g., PT-98421"
+            disabled={submitting}
+          />
+        </div>
+
+        <div className="form-group">
+          <label className="form-label" htmlFor="edit-pt-referral">Referral Code (Optional)</label>
+          <input
+            id="edit-pt-referral"
+            type="text"
+            maxLength={32}
+            className="form-input"
+            value={form.referral_code}
+            onChange={(e) => setForm((f) => ({ ...f, referral_code: e.target.value.toUpperCase() }))}
+            placeholder="e.g., PHYSIO-101"
             disabled={submitting}
           />
         </div>

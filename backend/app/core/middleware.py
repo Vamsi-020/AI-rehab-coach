@@ -15,7 +15,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 from backend.app.core.config import settings
 from backend.app.core.logging import logger
-from backend.app.database.connection import sanitize_connection_error
+from backend.app.database.pg_connection import sanitize_postgres_error
 
 
 _NO_STORE_PREFIXES = (
@@ -229,7 +229,7 @@ class UnhandledExceptionMiddleware:
             method = scope.get("method", "UNKNOWN")
             path = scope.get("path", "")
             logger.error(
-                f"Unhandled server exception on {method} {path}: {sanitize_connection_error(exc)}",
+                f"Unhandled server exception on {method} {path}: {sanitize_postgres_error(exc)}",
             )
             if response_started:
                 raise

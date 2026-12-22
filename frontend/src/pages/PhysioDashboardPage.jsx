@@ -18,7 +18,13 @@ import PrescriptionModal from '../components/exercise/PrescriptionModal';
 import PatientProgressReview from '../components/therapist/PatientProgressReview';
 import AppointmentScheduler from '../components/appointments/AppointmentScheduler';
 import PhysioReportsPanel from '../components/reports/PhysioReportsPanel';
-import { getClinicianDashboard, getExercises, getTherapistAnalytics } from '../api/client';
+import RegistrationApprovalPanel from '../components/registrations/RegistrationApprovalPanel';
+import {
+  getClinicianDashboard,
+  getExercises,
+  getTherapistAnalytics,
+  getTherapistRegistrations,
+} from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { getDefaultDashboardPage, isPhysioRole } from '../utils/roles';
 
@@ -54,6 +60,7 @@ const PhysioDashboardPage = ({ onNavigate, initialTab = 'roster' }) => {
   const [exercises, setExercises] = useState([]);
   const [analyticsPeriod, setAnalyticsPeriod] = useState('weekly');
   const [periodAnalytics, setPeriodAnalytics] = useState(null);
+  const [pendingRegistrationsCount, setPendingRegistrationsCount] = useState(0);
 
   const [selectedPatientId, setSelectedPatientId] = useState(null);
   const [reviewRefreshToken, setReviewRefreshToken] = useState(0);
@@ -77,10 +84,11 @@ const PhysioDashboardPage = ({ onNavigate, initialTab = 'roster' }) => {
     setLoading(true);
     setError(null);
     try {
-      const [dashRes, exRes, analyticsRes] = await Promise.all([
+      const [dashRes, exRes, analyticsRes, pendingRegRes] = await Promise.all([
         getClinicianDashboard(),
         getExercises().catch(() => ({ exercises: [] })),
         getTherapistAnalytics(analyticsPeriod).catch(() => null),
+        getTherapistRegistrations({ statusFilter: 'pending' }).catch(() => null),
       ]);
 
       if (dashRes && dashRes.metrics) {
@@ -90,6 +98,11 @@ const PhysioDashboardPage = ({ onNavigate, initialTab = 'roster' }) => {
       }
       if (exRes && exRes.exercises) {
         setExercises(exRes.exercises);
+      }
+      if (pendingRegRes) {
+        setPendingRegistrationsCount(
+          Number(pendingRegRes.total ?? pendingRegRes.registrations?.length ?? 0)
+        );
       }
       setPeriodAnalytics(analyticsRes);
     } catch (err) {
@@ -322,6 +335,7 @@ const PhysioDashboardPage = ({ onNavigate, initialTab = 'roster' }) => {
             <NavigationTabs
               tabs={[
                 { id: 'roster', label: 'Clinical Roster & Analytics', count: patients.length },
+                { id: 'registrations', label: 'Pending Approvals', count: pendingRegistrationsCount },
                 { id: 'appointments', label: 'Appointments' },
                 { id: 'reports', label: 'Caseload Reports' },
               ]}
@@ -329,7 +343,13 @@ const PhysioDashboardPage = ({ onNavigate, initialTab = 'roster' }) => {
               onTabChange={setActiveTab}
             />
 
-            {activeTab === 'appointments' ? (
+            {activeTab === 'registrations' ? (
+              <RegistrationApprovalPanel
+                roleMode="physio"
+                onChanged={fetchDashboardData}
+                onToast={showToast}
+              />
+            ) : activeTab === 'appointments' ? (
               <AppointmentScheduler
                 roleMode="physio"
                 patients={patients}

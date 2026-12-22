@@ -100,7 +100,14 @@ const LoginPage = ({ onNavigate, initialRole = 'patient' }) => {
           {error && (
             <div className="auth-error-banner" role="alert">
               <AlertCircleIcon size={16} />
-              <span>{error}</span>
+              <div>
+                <span>{error}</span>
+                {error.toLowerCase().includes('pending') && (
+                  <div style={{ fontSize: '0.8rem', marginTop: 4, opacity: 0.9 }}>
+                    Your clinic administrator or referred physiotherapist must approve your registration before sign-in is enabled.
+                  </div>
+                )}
+              </div>
             </div>
           )}
 

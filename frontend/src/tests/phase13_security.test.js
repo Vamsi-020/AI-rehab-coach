@@ -44,8 +44,9 @@ assert(
 assert(
   authCtxSrc.includes('auth:unauthorized') &&
     authCtxSrc.includes("removeItem('rehab_active_exercise')") &&
-    authCtxSrc.includes("return await login(email, password)"),
-  'AuthContext clears session selection on logout/401 and routes register through verified login()'
+    !authCtxSrc.includes("return await login(email, password)") &&
+    authCtxSrc.includes("role: 'patient'"),
+  'AuthContext clears session selection on logout/401 and keeps pending registration unauthenticated until approved'
 );
 assert(
   clientSrc.includes("window.dispatchEvent(new CustomEvent('auth:unauthorized'))") &&

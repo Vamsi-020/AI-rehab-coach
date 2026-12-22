@@ -182,16 +182,16 @@ export function AuthProvider({ children }) {
   }, []);
 
   /**
-   * Register a new patient account, then automatically log in with server role verification.
-   * Returns the verified user object.
+   * Register a new patient account for clinic approval.
+   * Newly self-registered patients start as status='pending' / is_active=false and are NOT logged in automatically.
    */
-  const register = useCallback(
-    async (full_name, email, password) => {
-      await api.register(full_name, email, password, 'patient');
-      return await login(email, password);
-    },
-    [login]
-  );
+  const register = useCallback(async (full_name, email, password, options = {}) => {
+    const data = await api.register(full_name, email, password, {
+      role: 'patient',
+      ...(options || {}),
+    });
+    return data;
+  }, []);
 
   /**
    * Log out — clears all stored auth and active session selection state.

@@ -109,6 +109,7 @@ class AdminTherapistItem(BaseModel):
     license_number: Optional[str] = None
     specialty: Optional[str] = None
     clinic_organization: Optional[str] = None
+    referral_code: Optional[str] = None
     is_accepting_patients: bool = True
     assigned_patients_count: int = 0
     created_at: Optional[datetime] = None
@@ -162,6 +163,7 @@ class AdminTherapistUpdateRequest(BaseModel):
     license_number: Optional[str] = Field(default=None, max_length=80)
     specialty: Optional[str] = Field(default=None, max_length=160)
     clinic_organization: Optional[str] = Field(default=None, max_length=160)
+    referral_code: Optional[str] = Field(default=None, max_length=32)
     is_accepting_patients: Optional[bool] = None
 
     @field_validator("full_name", "license_number", "specialty", "clinic_organization", mode="before")
@@ -169,6 +171,14 @@ class AdminTherapistUpdateRequest(BaseModel):
     def strip_clinician_fields(cls, v: Optional[str]) -> Optional[str]:
         if isinstance(v, str):
             return v.strip()
+        return v
+
+    @field_validator("referral_code", mode="before")
+    @classmethod
+    def normalize_referral_code(cls, v: Optional[str]) -> Optional[str]:
+        if isinstance(v, str):
+            cleaned = v.strip().upper()
+            return cleaned or None
         return v
 
 

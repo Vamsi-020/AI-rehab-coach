@@ -393,7 +393,7 @@ async def update_invoice(
         )
         if due_date < inv_date:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="due_date cannot be earlier than invoice_date.",
             )
 
@@ -415,7 +415,7 @@ async def update_invoice(
                 tax_amount_override=payload.tax_amount,
             )
         except ValueError as exc:
-            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
 
         admin_id_raw = str(admin_user.get("_id") or admin_user.get("id"))
         admin_orm = await resolve_user_orm(db, admin_id_raw)
@@ -532,7 +532,7 @@ async def record_payment(
     pay_cents = to_cents(pay_dec)
     if pay_cents <= 0:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Payment amount must be greater than zero.",
         )
 

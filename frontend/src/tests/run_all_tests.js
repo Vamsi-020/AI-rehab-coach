@@ -42,6 +42,7 @@ const suites = [
   'phase25_patient_app.test.js',
   'phase26_audit.test.js',
   'exercise_consistency.test.js',
+  'patient_approval_ui.test.js',
 ];
 
 

@@ -219,7 +219,7 @@ async def create_session(
         and payload.peak_angle_degrees is None
     ):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Cannot save an empty session with no repetitions or movement metrics detected.",
         )
 
