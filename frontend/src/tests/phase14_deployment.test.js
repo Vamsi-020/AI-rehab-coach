@@ -62,11 +62,12 @@ assert(
   'Frontend .env.example, Dockerfile, and nginx.conf exist without separate vercel.json'
 );
 
-const rootRenderYaml = fs.readFileSync(path.resolve(FRONTEND_ROOT, '..', 'render.yaml'), 'utf8');
+const backendDockerfile = fs.readFileSync(path.resolve(FRONTEND_ROOT, '../backend/Dockerfile'), 'utf8');
 assert(
-  rootRenderYaml.includes('dockerfilePath: ./backend/Dockerfile') &&
-    rootRenderYaml.includes('healthCheckPath: /api/health'),
-  'Root render.yaml configures single Render Web Service serving frontend + API'
+  backendDockerfile.includes('VITE_API_BASE_URL=/api/v1') &&
+    backendDockerfile.includes('backend.main:app') &&
+    !fs.existsSync(path.resolve(FRONTEND_ROOT, '..', 'render.yaml')),
+  'Single-service backend/Dockerfile builds frontend + API without obsolete render.yaml'
 );
 
 const viteConfigSrc = fs.readFileSync(path.resolve(FRONTEND_ROOT, 'vite.config.js'), 'utf8');

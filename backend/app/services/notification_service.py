@@ -1,4 +1,4 @@
-"""Unified notification service layer (Phase 17 & Phase 24).
+"""Unified notification service layer (SQLAlchemy 2.x Async PostgreSQL).
 
 Responsibilities:
 - Create deduplicated notifications across appointments, billing, rehabilitation, and progress
@@ -6,24 +6,35 @@ Responsibilities:
 - Retrieve notifications scoped strictly to the authenticated recipient (Admin, Physio, Patient)
 - Support mark-as-read, mark-all-as-read, unread-count polling, and preference management
 - Evaluate recovery milestones based on stored session data with idempotency checks
-
-IMPORTANT: This service never trusts a recipient user ID supplied by client inputs.
-All reads, updates, and preference checks are scoped to the JWT-authenticated user ID.
 """
 
-from datetime import datetime
-from typing import Any, Dict, List, Optional
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Union
+import uuid
 
-from bson import ObjectId
 from fastapi import HTTPException, status
+from sqlalchemy import and_, func, or_, select, text, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.app.database.collections import Collections
-from backend.app.database.connection import db_manager
+from backend.app.database.pg_helpers import (
+    ensure_aware_utc,
+    has_pg_private_function,
+    is_valid_entity_id,
+    open_pg_session,
+    resolve_orm_by_id,
+    resolve_user_orm,
+)
 from backend.app.models.notification import (
     NotificationCategory,
     NotificationType,
     get_notification_category,
     get_types_for_category,
+)
+from backend.app.models.sql_models import (
+    NotificationORM,
+    NotificationPreferenceORM,
+    RehabilitationSessionORM,
 )
 from backend.app.schemas.notification import (
     NotificationListResponse,
@@ -44,50 +55,25 @@ PREFERENCE_CATEGORIES = (
 VALID_FILTER_CATEGORIES = set(PREFERENCE_CATEGORIES) | {NotificationCategory.SYSTEM.value}
 
 
-# ---------------------------------------------------------------------------
-# Internal helpers
-# ---------------------------------------------------------------------------
-
-def _get_col(name: str):
-    """Retrieve MongoDB collection or raise HTTP 503 if unavailable."""
-    col = db_manager.get_collection(name)
-    if col is None:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Database is currently unavailable. Please try again later.",
-        )
-    return col
-
-
-def _id_variants(user_id: str) -> List[Any]:
-    """Return a list of ObjectId and string variants for a user ID, for flexible DB queries."""
-    variants: List[Any] = [user_id]
-    if ObjectId.is_valid(user_id):
-        variants.append(ObjectId(user_id))
-    return variants
-
-
-def _notification_doc_to_response(doc: Dict[str, Any]) -> NotificationResponse:
-    """Convert a raw MongoDB notification document to NotificationResponse."""
-    notif_type = str(doc.get("type", "system"))
-    category = str(doc.get("category") or get_notification_category(notif_type))
-    read_at_raw = doc.get("read_at")
+def _notification_orm_to_response(row: NotificationORM) -> NotificationResponse:
+    notif_type = str(row.type or "system")
+    category = str(row.category or get_notification_category(notif_type))
     return NotificationResponse(
-        id=str(doc["_id"]),
-        recipient_user_id=str(doc.get("recipient_user_id", "")),
+        id=str(row.id),
+        recipient_user_id=str(row.recipient_user_id),
         type=notif_type,
         category=category,
-        title=str(doc.get("title", "")),
-        message=str(doc.get("message", "")),
-        action_url=doc.get("action_url"),
-        is_read=bool(doc.get("is_read", False)),
-        read_at=read_at_raw,
-        created_at=doc.get("created_at"),
+        title=str(row.title or ""),
+        message=str(row.message or ""),
+        action_url=row.action_url,
+        is_read=bool(row.is_read),
+        read_at=ensure_aware_utc(row.read_at),
+        created_at=ensure_aware_utc(row.created_at),
     )
 
 
-def _category_query_filter(category: Optional[str]) -> Optional[Dict[str, Any]]:
-    """Build Mongo filter matching a canonical notification category (handles legacy docs without category field)."""
+def _category_sql_filter(category: Optional[str]):
+    """Build SQLAlchemy WHERE clause for a canonical notification category."""
     if not category:
         return None
     normalized = category.strip().lower()
@@ -99,32 +85,16 @@ def _category_query_filter(category: Optional[str]) -> Optional[Dict[str, Any]]:
             detail=f"Invalid notification category '{category}'. Expected one of: {', '.join(sorted(VALID_FILTER_CATEGORIES))}.",
         )
     matching_types = get_types_for_category(normalized)
-    branches: List[Dict[str, Any]] = [{"category": normalized}]
     if matching_types:
-        branches.append({"type": {"$in": matching_types}})
-    return {"$or": branches}
+        return or_(
+            NotificationORM.category == normalized,
+            NotificationORM.type.in_(matching_types),
+        )
+    return NotificationORM.category == normalized
 
 
-async def _is_category_enabled_for_user(recipient_user_id: str, category: str) -> bool:
-    """Return True unless the recipient has explicitly disabled this preference category."""
-    if category not in PREFERENCE_CATEGORIES:
-        return True
-    try:
-        prefs_col = db_manager.get_collection(Collections.NOTIFICATION_PREFERENCES)
-        if prefs_col is None:
-            return True
-        pref_doc = await prefs_col.find_one({"user_id": {"$in": _id_variants(recipient_user_id)}})
-        if not isinstance(pref_doc, dict):
-            return True
-        if pref_doc.get(category) is False:
-            return False
-        return True
-    except Exception:
-        return True
-
-
-def _prefs_doc_to_response(doc: Optional[Dict[str, Any]]) -> NotificationPreferencesResponse:
-    if not isinstance(doc, dict):
+def _prefs_orm_to_response(pref: Optional[NotificationPreferenceORM]) -> NotificationPreferencesResponse:
+    if pref is None:
         return NotificationPreferencesResponse(
             appointments=True,
             billing=True,
@@ -133,17 +103,42 @@ def _prefs_doc_to_response(doc: Optional[Dict[str, Any]]) -> NotificationPrefere
             updated_at=None,
         )
     return NotificationPreferencesResponse(
-        appointments=doc.get("appointments", True) is not False,
-        billing=doc.get("billing", True) is not False,
-        rehabilitation=doc.get("rehabilitation", True) is not False,
-        progress=doc.get("progress", True) is not False,
-        updated_at=doc.get("updated_at"),
+        appointments=bool(pref.appointments),
+        billing=bool(pref.billing),
+        rehabilitation=bool(pref.rehabilitation),
+        progress=bool(pref.progress),
+        updated_at=ensure_aware_utc(pref.updated_at),
     )
 
 
-# ---------------------------------------------------------------------------
-# Core Notification Operations
-# ---------------------------------------------------------------------------
+async def _resolve_recipient_uuid(db: AsyncSession, recipient_user_id: str) -> Optional[uuid.UUID]:
+    user = await resolve_user_orm(db, recipient_user_id)
+    if user is not None:
+        return user.id
+    return None
+
+
+async def _is_category_enabled_for_user(
+    db: AsyncSession,
+    recipient_uuid: uuid.UUID,
+    category: str,
+) -> bool:
+    if category not in PREFERENCE_CATEGORIES:
+        return True
+    try:
+        async with db.begin_nested():
+            res = await db.execute(
+                select(NotificationPreferenceORM).where(
+                    NotificationPreferenceORM.user_id == recipient_uuid
+                )
+            )
+            pref = res.scalar_one_or_none()
+        if pref is None:
+            return True
+        return getattr(pref, category, True) is not False
+    except Exception:
+        return True
+
 
 async def create_notification(
     recipient_user_id: str,
@@ -153,60 +148,106 @@ async def create_notification(
     action_url: Optional[str] = None,
     event_key: Optional[str] = None,
     respect_preferences: bool = True,
+    session: Optional[AsyncSession] = None,
 ) -> Optional[NotificationResponse]:
-    """Insert a new notification document for the given recipient with idempotency & preference enforcement.
-
-    Args:
-        recipient_user_id: The recipient user's ID (never from client).
-        notification_type: One of the NotificationType enum values.
-        title: Short notification headline.
-        message: Full notification body content.
-        action_url: Optional deep-link route for the notification action.
-        event_key: Optional idempotency key to prevent duplicate notifications.
-        respect_preferences: Whether to honor user-level category opt-outs.
-
-    Returns:
-        NotificationResponse, or None if suppressed by recipient's category preferences.
-    """
-    col = _get_col(Collections.NOTIFICATIONS)
-    now = datetime.utcnow()
+    """Insert a new notification row with idempotency & preference enforcement."""
     category = get_notification_category(notification_type)
+    now = datetime.now(timezone.utc)
 
-    if respect_preferences:
-        enabled = await _is_category_enabled_for_user(recipient_user_id, category)
-        if not enabled:
+    async with open_pg_session(session) as db:
+        recipient_uuid = await _resolve_recipient_uuid(db, recipient_user_id)
+        if recipient_uuid is None:
             return None
 
-    recipient_obj = ObjectId(recipient_user_id) if ObjectId.is_valid(recipient_user_id) else recipient_user_id
+        if await has_pg_private_function(db, "create_notification_scoped"):
+            async with db.begin_nested():
+                row = (
+                    await db.execute(
+                        text(
+                            "SELECT id, recipient_user_id, type, category, title, message, "
+                            "action_url, is_read, read_at, event_key, created_at, updated_at "
+                            "FROM app_private.create_notification_scoped("
+                            ":p_id, :p_recipient_user_id, :p_type, :p_category, :p_title, "
+                            ":p_message, :p_action_url, :p_event_key, :p_respect_preferences)"
+                        ),
+                        {
+                            "p_id": uuid.uuid4(),
+                            "p_recipient_user_id": recipient_uuid,
+                            "p_type": notification_type.value,
+                            "p_category": category,
+                            "p_title": title,
+                            "p_message": message,
+                            "p_action_url": action_url,
+                            "p_event_key": event_key,
+                            "p_respect_preferences": bool(respect_preferences),
+                        },
+                    )
+                ).mappings().first()
+            if row is None:
+                return None
+            return NotificationResponse(
+                id=str(row["id"]),
+                recipient_user_id=str(row["recipient_user_id"]),
+                type=row["type"],
+                category=row["category"] or get_notification_category(row["type"]),
+                title=row["title"],
+                message=row["message"],
+                action_url=row["action_url"],
+                is_read=bool(row["is_read"]),
+                read_at=ensure_aware_utc(row["read_at"]),
+                created_at=ensure_aware_utc(row["created_at"]) or now,
+                updated_at=ensure_aware_utc(row["updated_at"]),
+            )
 
-    if event_key:
-        existing = await col.find_one(
-            {
-                "recipient_user_id": {"$in": _id_variants(recipient_user_id)},
-                "event_key": event_key,
-            }
+        if respect_preferences:
+            enabled = await _is_category_enabled_for_user(db, recipient_uuid, category)
+            if not enabled:
+                return None
+
+        if event_key:
+            existing_res = await db.execute(
+                select(NotificationORM).where(
+                    NotificationORM.recipient_user_id == recipient_uuid,
+                    NotificationORM.event_key == event_key,
+                )
+            )
+            existing = existing_res.scalar_one_or_none()
+            if existing is not None:
+                return _notification_orm_to_response(existing)
+
+        notif = NotificationORM(
+            id=uuid.uuid4(),
+            recipient_user_id=recipient_uuid,
+            type=notification_type.value,
+            category=category,
+            title=title,
+            message=message,
+            action_url=action_url,
+            is_read=False,
+            read_at=None,
+            event_key=event_key,
+            created_at=now,
+            updated_at=now,
         )
-        if existing:
-            return _notification_doc_to_response(existing)
+        try:
+            async with db.begin_nested():
+                db.add(notif)
+                await db.flush()
+            await db.refresh(notif)
+        except IntegrityError:
+            if event_key:
+                existing_res = await db.execute(
+                    select(NotificationORM).where(
+                        NotificationORM.recipient_user_id == recipient_uuid,
+                        NotificationORM.event_key == event_key,
+                    )
+                )
+                existing = existing_res.scalar_one_or_none()
+                if existing is not None:
+                    return _notification_orm_to_response(existing)
+            raise
 
-    doc: Dict[str, Any] = {
-        "_id": ObjectId(),
-        "recipient_user_id": recipient_obj,
-        "type": notification_type.value,
-        "category": category,
-        "title": title,
-        "message": message,
-        "action_url": action_url,
-        "is_read": False,
-        "read_at": None,
-        "created_at": now,
-        "updated_at": now,
-    }
-    if event_key:
-        doc["event_key"] = event_key
-
-    await col.insert_one(doc)
-    return _notification_doc_to_response(doc)
+        return _notification_orm_to_response(notif)
 
 
 async def get_patient_notifications(
@@ -216,54 +257,88 @@ async def get_patient_notifications(
     category: Optional[str] = None,
     unread_only: bool = False,
 ) -> NotificationListResponse:
-    """Retrieve notifications strictly scoped to the authenticated recipient (any role).
+    """Retrieve notifications strictly scoped to the authenticated recipient (any role)."""
+    cat_filter = _category_sql_filter(category)
+    async with open_pg_session() as db:
+        recipient_uuid = await _resolve_recipient_uuid(db, recipient_user_id)
+        if recipient_uuid is None:
+            return NotificationListResponse(
+                notifications=[],
+                unread_count=0,
+                total=0,
+                total_all=0,
+                category_unread_counts={cat: 0 for cat in VALID_FILTER_CATEGORIES},
+            )
 
-    Supports optional category filtering, unread-only filtering, and offset/limit pagination.
-    """
-    col = _get_col(Collections.NOTIFICATIONS)
-    base_query: Dict[str, Any] = {"recipient_user_id": {"$in": _id_variants(recipient_user_id)}}
+        conditions = [NotificationORM.recipient_user_id == recipient_uuid]
+        if cat_filter is not None:
+            conditions.append(cat_filter)
+        if unread_only:
+            conditions.append(NotificationORM.is_read.is_(False))
 
-    query_parts: List[Dict[str, Any]] = [base_query]
-    cat_filter = _category_query_filter(category)
-    if cat_filter:
-        query_parts.append(cat_filter)
-    if unread_only:
-        query_parts.append({"is_read": False})
+        stmt = (
+            select(NotificationORM)
+            .where(*conditions)
+            .order_by(NotificationORM.created_at.desc())
+            .offset(max(0, offset))
+            .limit(limit)
+        )
+        rows = (await db.execute(stmt)).scalars().all()
+        notifications = [_notification_orm_to_response(row) for row in rows]
 
-    query: Dict[str, Any] = base_query if len(query_parts) == 1 else {"$and": query_parts}
+        is_unfiltered_first_page = (
+            offset == 0 and cat_filter is None and not unread_only and len(rows) < limit
+        )
+        if is_unfiltered_first_page:
+            unread_count = sum(1 for n in notifications if not n.is_read)
+            total_all = len(notifications)
+            cat_counts: Dict[str, int] = {cat: 0 for cat in VALID_FILTER_CATEGORIES}
+            for n in notifications:
+                if not n.is_read:
+                    cat_counts[n.category] = cat_counts.get(n.category, 0) + 1
+        else:
+            unread_count = int(
+                (
+                    await db.execute(
+                        select(func.count(NotificationORM.id)).where(
+                            NotificationORM.recipient_user_id == recipient_uuid,
+                            NotificationORM.is_read.is_(False),
+                        )
+                    )
+                ).scalar_one()
+                or 0
+            )
+            total_all = int(
+                (
+                    await db.execute(
+                        select(func.count(NotificationORM.id)).where(*conditions)
+                    )
+                ).scalar_one()
+                or 0
+            )
+            unread_rows = (
+                await db.execute(
+                    select(NotificationORM)
+                    .where(
+                        NotificationORM.recipient_user_id == recipient_uuid,
+                        NotificationORM.is_read.is_(False),
+                    )
+                    .order_by(NotificationORM.created_at.desc())
+                    .limit(500)
+                )
+            ).scalars().all()
+            cat_counts = {cat: 0 for cat in VALID_FILTER_CATEGORIES}
+            for urow in unread_rows:
+                c = str(urow.category or get_notification_category(str(urow.type or "system")))
+                cat_counts[c] = cat_counts.get(c, 0) + 1
 
-    cursor = col.find(query).sort("created_at", -1)
-    if offset > 0 and hasattr(cursor, "skip"):
-        cursor = cursor.skip(offset)
-    cursor = cursor.limit(limit)
-    docs = await cursor.to_list(length=limit)
-
-    notifications = [_notification_doc_to_response(doc) for doc in docs]
-
-    is_unfiltered_first_page = offset == 0 and cat_filter is None and not unread_only and len(docs) < limit
-    if is_unfiltered_first_page:
-        unread_count = sum(1 for n in notifications if not n.is_read)
-        total_all = len(notifications)
-        cat_counts: Dict[str, int] = {cat: 0 for cat in VALID_FILTER_CATEGORIES}
-        for n in notifications:
-            if not n.is_read:
-                cat_counts[n.category] = cat_counts.get(n.category, 0) + 1
-    else:
-        unread_count = await col.count_documents({**base_query, "is_read": False})
-        total_all = await col.count_documents(query)
-        unread_docs = await col.find({**base_query, "is_read": False}).sort("created_at", -1).limit(500).to_list(length=500)
-        cat_counts = {cat: 0 for cat in VALID_FILTER_CATEGORIES}
-        for udoc in unread_docs:
-            c = str(udoc.get("category") or get_notification_category(str(udoc.get("type", "system"))))
-            cat_counts[c] = cat_counts.get(c, 0) + 1
-
-    return NotificationListResponse(
-        notifications=notifications,
-        unread_count=unread_count,
-        total=len(notifications),
-        total_all=total_all,
-        category_unread_counts=cat_counts,
-    )
+        return NotificationListResponse(
+            notifications=notifications,
+            unread_count=unread_count,
+            total=len(notifications),
+            total_all=total_all,
+            category_unread_counts=cat_counts,
+        )
 
 
 # Canonical alias for multi-role callers
@@ -272,14 +347,19 @@ get_user_notifications = get_patient_notifications
 
 async def get_unread_count(recipient_user_id: str) -> NotificationUnreadCountResponse:
     """Return lightweight unread notification count for polling."""
-    col = _get_col(Collections.NOTIFICATIONS)
-    count = await col.count_documents(
-        {
-            "recipient_user_id": {"$in": _id_variants(recipient_user_id)},
-            "is_read": False,
-        }
-    )
-    return NotificationUnreadCountResponse(unread_count=int(count))
+    async with open_pg_session() as db:
+        recipient_uuid = await _resolve_recipient_uuid(db, recipient_user_id)
+        if recipient_uuid is None:
+            return NotificationUnreadCountResponse(unread_count=0)
+        count = (
+            await db.execute(
+                select(func.count(NotificationORM.id)).where(
+                    NotificationORM.recipient_user_id == recipient_uuid,
+                    NotificationORM.is_read.is_(False),
+                )
+            )
+        ).scalar_one()
+        return NotificationUnreadCountResponse(unread_count=int(count or 0))
 
 
 async def mark_notification_as_read(
@@ -287,40 +367,39 @@ async def mark_notification_as_read(
     notification_id: str,
 ) -> NotificationMarkReadResponse:
     """Mark a specific notification as read, enforcing recipient ownership."""
-    if not ObjectId.is_valid(notification_id):
+    if not is_valid_entity_id(notification_id):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid notification ID format.",
         )
 
-    col = _get_col(Collections.NOTIFICATIONS)
+    async with open_pg_session() as db:
+        notif = await resolve_orm_by_id(db, NotificationORM, notification_id)
+        if notif is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Notification not found.",
+            )
 
-    doc = await col.find_one({"_id": ObjectId(notification_id)})
-    if not doc:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Notification not found.",
+        recipient_uuid = await _resolve_recipient_uuid(db, recipient_user_id)
+        if recipient_uuid is None or notif.recipient_user_id != recipient_uuid:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access forbidden: This notification does not belong to your account.",
+            )
+
+        now = datetime.now(timezone.utc)
+        notif.is_read = True
+        if notif.read_at is None:
+            notif.read_at = now
+        notif.updated_at = now
+        await db.flush()
+
+        return NotificationMarkReadResponse(
+            id=str(notif.id),
+            is_read=True,
+            message="Notification marked as read.",
         )
-
-    doc_recipient = str(doc.get("recipient_user_id", ""))
-    expected_obj_str = str(ObjectId(recipient_user_id) if ObjectId.is_valid(recipient_user_id) else recipient_user_id)
-    if doc_recipient != recipient_user_id and doc_recipient != expected_obj_str:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access forbidden: This notification does not belong to your account.",
-        )
-
-    now = datetime.utcnow()
-    await col.update_one(
-        {"_id": ObjectId(notification_id)},
-        {"$set": {"is_read": True, "read_at": doc.get("read_at") or now, "updated_at": now}},
-    )
-
-    return NotificationMarkReadResponse(
-        id=notification_id,
-        is_read=True,
-        message="Notification marked as read.",
-    )
 
 
 async def mark_all_notifications_as_read(
@@ -328,51 +407,67 @@ async def mark_all_notifications_as_read(
     category: Optional[str] = None,
 ) -> NotificationMarkAllReadResponse:
     """Mark all unread notifications (optionally filtered by category) as read for the recipient."""
-    col = _get_col(Collections.NOTIFICATIONS)
-    base_query: Dict[str, Any] = {
-        "recipient_user_id": {"$in": _id_variants(recipient_user_id)},
-        "is_read": False,
-    }
-    cat_filter = _category_query_filter(category)
-    query: Dict[str, Any] = base_query if cat_filter is None else {"$and": [base_query, cat_filter]}
-
-    now = datetime.utcnow()
-    if hasattr(col, "update_many"):
-        result = await col.update_many(
-            query,
-            {"$set": {"is_read": True, "read_at": now, "updated_at": now}},
-        )
-        updated_count = int(getattr(result, "modified_count", 0) or 0)
-    else:
-        docs = await col.find(query).to_list(length=500)
-        updated_count = 0
-        for d in docs:
-            await col.update_one(
-                {"_id": d["_id"]},
-                {"$set": {"is_read": True, "read_at": now, "updated_at": now}},
+    cat_filter = _category_sql_filter(category)
+    async with open_pg_session() as db:
+        recipient_uuid = await _resolve_recipient_uuid(db, recipient_user_id)
+        if recipient_uuid is None:
+            return NotificationMarkAllReadResponse(
+                updated_count=0,
+                unread_count=0,
+                message="All matching notifications are already read.",
             )
-            updated_count += 1
 
-    remaining_unread = await col.count_documents(
-        {"recipient_user_id": {"$in": _id_variants(recipient_user_id)}, "is_read": False}
-    )
+        conditions = [
+            NotificationORM.recipient_user_id == recipient_uuid,
+            NotificationORM.is_read.is_(False),
+        ]
+        if cat_filter is not None:
+            conditions.append(cat_filter)
 
-    return NotificationMarkAllReadResponse(
-        updated_count=updated_count,
-        unread_count=int(remaining_unread),
-        message=(
-            f"Marked {updated_count} notification(s) as read."
-            if updated_count > 0
-            else "All matching notifications are already read."
-        ),
-    )
+        now = datetime.now(timezone.utc)
+        res = await db.execute(
+            update(NotificationORM)
+            .where(*conditions)
+            .values(is_read=True, read_at=now, updated_at=now)
+        )
+        updated_count = int(res.rowcount or 0)
+
+        remaining_unread = int(
+            (
+                await db.execute(
+                    select(func.count(NotificationORM.id)).where(
+                        NotificationORM.recipient_user_id == recipient_uuid,
+                        NotificationORM.is_read.is_(False),
+                    )
+                )
+            ).scalar_one()
+            or 0
+        )
+
+        return NotificationMarkAllReadResponse(
+            updated_count=updated_count,
+            unread_count=remaining_unread,
+            message=(
+                f"Marked {updated_count} notification(s) as read."
+                if updated_count > 0
+                else "All matching notifications are already read."
+            ),
+        )
 
 
 async def get_user_preferences(user_id: str) -> NotificationPreferencesResponse:
     """Retrieve notification category preferences for the authenticated user."""
-    prefs_col = _get_col(Collections.NOTIFICATION_PREFERENCES)
-    doc = await prefs_col.find_one({"user_id": {"$in": _id_variants(user_id)}})
-    return _prefs_doc_to_response(doc)
+    async with open_pg_session() as db:
+        recipient_uuid = await _resolve_recipient_uuid(db, user_id)
+        if recipient_uuid is None:
+            return _prefs_orm_to_response(None)
+        res = await db.execute(
+            select(NotificationPreferenceORM).where(
+                NotificationPreferenceORM.user_id == recipient_uuid
+            )
+        )
+        pref = res.scalar_one_or_none()
+        return _prefs_orm_to_response(pref)
 
 
 async def update_user_preferences(
@@ -380,36 +475,47 @@ async def update_user_preferences(
     payload: NotificationPreferencesUpdateRequest,
 ) -> NotificationPreferencesResponse:
     """Persist notification category toggles for the authenticated user."""
-    prefs_col = _get_col(Collections.NOTIFICATION_PREFERENCES)
-    existing = await prefs_col.find_one({"user_id": {"$in": _id_variants(user_id)}})
-    current = _prefs_doc_to_response(existing)
+    async with open_pg_session() as db:
+        recipient_uuid = await _resolve_recipient_uuid(db, user_id)
+        if recipient_uuid is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
 
-    now = datetime.utcnow()
-    user_obj = ObjectId(user_id) if ObjectId.is_valid(user_id) else user_id
-    next_values = {
-        "appointments": payload.appointments if payload.appointments is not None else current.appointments,
-        "billing": payload.billing if payload.billing is not None else current.billing,
-        "rehabilitation": payload.rehabilitation if payload.rehabilitation is not None else current.rehabilitation,
-        "progress": payload.progress if payload.progress is not None else current.progress,
-        "updated_at": now,
-    }
-
-    if existing:
-        await prefs_col.update_one(
-            {"_id": existing["_id"]},
-            {"$set": next_values},
+        res = await db.execute(
+            select(NotificationPreferenceORM).where(
+                NotificationPreferenceORM.user_id == recipient_uuid
+            )
         )
-    else:
-        await prefs_col.insert_one(
-            {
-                "_id": ObjectId(),
-                "user_id": user_obj,
-                "created_at": now,
-                **next_values,
-            }
-        )
+        pref = res.scalar_one_or_none()
+        current = _prefs_orm_to_response(pref)
+        now = datetime.now(timezone.utc)
 
-    return NotificationPreferencesResponse(**next_values)
+        next_appointments = payload.appointments if payload.appointments is not None else current.appointments
+        next_billing = payload.billing if payload.billing is not None else current.billing
+        next_rehab = payload.rehabilitation if payload.rehabilitation is not None else current.rehabilitation
+        next_progress = payload.progress if payload.progress is not None else current.progress
+
+        if pref is not None:
+            pref.appointments = next_appointments
+            pref.billing = next_billing
+            pref.rehabilitation = next_rehab
+            pref.progress = next_progress
+            pref.updated_at = now
+        else:
+            pref = NotificationPreferenceORM(
+                id=uuid.uuid4(),
+                user_id=recipient_uuid,
+                appointments=next_appointments,
+                billing=next_billing,
+                rehabilitation=next_rehab,
+                progress=next_progress,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(pref)
+
+        await db.flush()
+        await db.refresh(pref)
+        return _prefs_orm_to_response(pref)
 
 
 # ---------------------------------------------------------------------------
@@ -460,67 +566,70 @@ _MILESTONE_DEFINITIONS = [
 ]
 
 
-async def _milestone_already_exists(
-    col,
-    recipient_user_id: str,
-    title: str,
-) -> bool:
-    """Check if a milestone notification with this title already exists for this user."""
-    query = {
-        "recipient_user_id": {"$in": _id_variants(recipient_user_id)},
-        "title": title,
-        "type": NotificationType.MILESTONE_UNLOCKED.value,
-    }
-    existing = await col.find_one(query)
-    return existing is not None
-
-
 async def evaluate_recovery_milestones(
     patient_user_id: str,
-    latest_session_doc: Dict[str, Any],
+    latest_session_doc: Union[Dict[str, Any], RehabilitationSessionORM],
+    session: Optional[AsyncSession] = None,
 ) -> List[NotificationResponse]:
     """Evaluate recovery milestones and create notifications for newly unlocked ones."""
-    sessions_col = _get_col(Collections.REHABILITATION_SESSIONS)
-    notif_col = _get_col(Collections.NOTIFICATIONS)
+    async with open_pg_session(session) as db:
+        recipient_uuid = await _resolve_recipient_uuid(db, patient_user_id)
+        if recipient_uuid is None:
+            return []
 
-    sessions_query = {"patient_id": {"$in": _id_variants(patient_user_id)}}
-    try:
-        total_sessions = await sessions_col.count_documents(sessions_query)
-    except Exception:
-        total_sessions = 0
-
-    form_accuracy = float(latest_session_doc.get("average_form_accuracy_pct", 0) or 0)
-    peak_angle = float(latest_session_doc.get("peak_angle_degrees", 0) or 0)
-
-    condition_results = {
-        "sessions_gte_3": total_sessions >= 3,
-        "sessions_gte_5": total_sessions >= 5,
-        "form_gte_90": form_accuracy >= 90.0,
-        "rom_gte_120": peak_angle >= 120.0,
-    }
-
-    created_notifications: List[NotificationResponse] = []
-
-    for milestone in _MILESTONE_DEFINITIONS:
-        condition_key = milestone["condition"]
-        if not condition_results.get(condition_key, False):
-            continue
-
-        already_sent = await _milestone_already_exists(
-            notif_col, patient_user_id, milestone["title"]
+        total_sessions = int(
+            (
+                await db.execute(
+                    select(func.count(RehabilitationSessionORM.id)).where(
+                        RehabilitationSessionORM.patient_user_id == recipient_uuid
+                    )
+                )
+            ).scalar_one()
+            or 0
         )
-        if already_sent:
-            continue
 
-        notif = await create_notification(
-            recipient_user_id=patient_user_id,
-            notification_type=milestone["type"],
-            title=milestone["title"],
-            message=milestone["message"],
-            action_url=milestone.get("action_url"),
-            event_key=f"milestone:{condition_key}",
-        )
-        if notif is not None:
-            created_notifications.append(notif)
+        if isinstance(latest_session_doc, RehabilitationSessionORM):
+            form_accuracy = float(latest_session_doc.average_form_accuracy_pct or 0)
+            peak_angle = float(latest_session_doc.peak_angle_degrees or 0)
+        else:
+            form_accuracy = float(latest_session_doc.get("average_form_accuracy_pct", 0) or 0)
+            peak_angle = float(latest_session_doc.get("peak_angle_degrees", 0) or 0)
 
-    return created_notifications
+        condition_results = {
+            "sessions_gte_3": total_sessions >= 3,
+            "sessions_gte_5": total_sessions >= 5,
+            "form_gte_90": form_accuracy >= 90.0,
+            "rom_gte_120": peak_angle >= 120.0,
+        }
+
+        created_notifications: List[NotificationResponse] = []
+        for milestone in _MILESTONE_DEFINITIONS:
+            condition_key = milestone["condition"]
+            if not condition_results.get(condition_key, False):
+                continue
+
+            existing = (
+                await db.execute(
+                    select(NotificationORM).where(
+                        NotificationORM.recipient_user_id == recipient_uuid,
+                        NotificationORM.title == milestone["title"],
+                        NotificationORM.type == NotificationType.MILESTONE_UNLOCKED.value,
+                    )
+                )
+            ).scalar_one_or_none()
+            if existing is not None:
+                continue
+
+            notif = await create_notification(
+                recipient_user_id=str(recipient_uuid),
+                notification_type=milestone["type"],
+                title=milestone["title"],
+                message=milestone["message"],
+                action_url=milestone.get("action_url"),
+                event_key=f"milestone:{condition_key}",
+                session=db,
+            )
+            if notif is not None:
+                created_notifications.append(notif)
+
+        return created_notifications

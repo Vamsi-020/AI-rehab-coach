@@ -34,7 +34,7 @@ def test_production_health_db_redacts_internal_details():
         "details": "ServerSelectionTimeoutError: cluster0.secret.mongodb.net:27017 timed out",
     }
     with (
-        patch("backend.app.routes.health.db_manager.check_health", AsyncMock(return_value=fake_disconnected)),
+        patch("backend.app.routes.health.pg_manager.check_health", AsyncMock(return_value=fake_disconnected)),
         patch("backend.app.routes.health.settings.ENVIRONMENT", "production"),
     ):
         res = client.get("/api/v1/health/db")
@@ -70,9 +70,7 @@ def test_deployment_artifacts_and_dependencies_present():
     dockerfile = (REPO_ROOT / "backend" / "Dockerfile").read_text(encoding="utf-8")
     assert "backend.main:app" in dockerfile and "USER appuser" in dockerfile
     assert "frontend-builder" in dockerfile and "VITE_API_BASE_URL=/api/v1" in dockerfile
-    render_yaml = (REPO_ROOT / "render.yaml").read_text(encoding="utf-8")
-    assert "/api/health" in render_yaml and "backend/Dockerfile" in render_yaml
-    assert render_yaml.count("- type: web") == 1
+    assert not (REPO_ROOT / "render.yaml").exists()
     assert not (REPO_ROOT / "frontend" / "vercel.json").exists()
     assert (REPO_ROOT / "docs" / "DEPLOYMENT.md").is_file()
 

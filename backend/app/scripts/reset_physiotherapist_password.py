@@ -1,4 +1,4 @@
-"""One-time CLI utility to reset the password of the existing physiotherapist account.
+"""One-time CLI utility to reset the password of the existing physiotherapist account (PostgreSQL).
 
 Targets strictly the designated physiotherapist account (clinician-dev@clinic.org),
 accepting only legitimate physiotherapist/clinician roles ('physiotherapist' or
@@ -13,14 +13,16 @@ Passwords are read securely via getpass.getpass() and are never logged or printe
 """
 
 import asyncio
-from datetime import datetime
+from datetime import datetime, timezone
 import getpass
 import sys
 
+from sqlalchemy import select
+
 from backend.app.core.dependencies import PHYSIO_ROLES
 from backend.app.core.security import hash_password, verify_password
-from backend.app.database.collections import Collections
-from backend.app.database.connection import db_manager, sanitize_connection_error
+from backend.app.database.pg_connection import pg_manager, sanitize_postgres_error
+from backend.app.models.sql_models import UserORM
 from backend.app.scripts.reset_patient_password import (
     MAX_PASSWORD_BYTES,
     MIN_PASSWORD_LENGTH,
@@ -42,89 +44,70 @@ def _prompt_new_password() -> str:
 
 
 async def _reset_physiotherapist_password(new_password: str) -> bool:
-    """Connect to MongoDB, verify exact clinician account & role, update hash/timestamp, and verify."""
+    """Connect to PostgreSQL, verify exact clinician account & role, update hash/timestamp, and verify."""
     try:
-        await db_manager.connect()
+        connected = await pg_manager.connect()
     except Exception as exc:
-        print(f"ERROR: Database connection failed: {sanitize_connection_error(exc)}")
+        print(f"ERROR: Database connection failed: {sanitize_postgres_error(exc)}")
         return False
 
     try:
-        if not db_manager.is_connected:
+        if not connected or not pg_manager.is_connected:
             print("ERROR: Database is unreachable. Cannot reset password.")
             return False
 
-        users_col = db_manager.get_collection(Collections.USERS)
-        if users_col is None:
-            print("ERROR: Users collection is unavailable.")
-            return False
+        async with pg_manager.session() as db:
+            matches = (
+                await db.execute(select(UserORM).where(UserORM.email == TARGET_EMAIL).limit(5))
+            ).scalars().all()
 
-        matches = await users_col.find(
-            {"email": TARGET_EMAIL},
-            {"_id": 1, "email": 1, "role": 1, "is_active": 1, "status": 1},
-        ).to_list(length=5)
+            if len(matches) == 0:
+                print(f"ERROR: Account '{TARGET_EMAIL}' was not found. Aborting without changes.")
+                return False
+            if len(matches) > 1:
+                print(
+                    f"ERROR: Multiple ({len(matches)}) accounts matched '{TARGET_EMAIL}'. "
+                    "Aborting without changes."
+                )
+                return False
 
-        if len(matches) == 0:
-            print(f"ERROR: Account '{TARGET_EMAIL}' was not found. Aborting without changes.")
-            return False
-        if len(matches) > 1:
+            target = matches[0]
+            actual_role = str(target.role or "").strip().lower()
+            if actual_role not in ALLOWED_CLINICIAN_ROLES:
+                allowed_display = ", ".join(sorted(ALLOWED_CLINICIAN_ROLES))
+                print(
+                    f"ERROR: Refusing password reset — account '{TARGET_EMAIL}' has role "
+                    f"'{actual_role or 'unknown'}'; expected one of: {allowed_display}."
+                )
+                return False
+
+            new_hash = hash_password(new_password)
+            now = datetime.now(timezone.utc)
+            target.hashed_password = new_hash
+            target.password_changed_at = now
+            target.updated_at = now
+            await db.flush()
+            await db.refresh(target)
+
+            if not verify_password(new_password, target.hashed_password or ""):
+                print("ERROR: Password verification check failed after update.")
+                return False
+
             print(
-                f"ERROR: Multiple ({len(matches)}) accounts matched '{TARGET_EMAIL}'. "
-                "Aborting without changes."
+                "Password reset and verified successfully for physiotherapist account: "
+                f"id={target.id}, "
+                f"email={target.email}, "
+                f"role={target.role}, "
+                f"is_active={target.is_active}, "
+                f"status={target.status}"
             )
-            return False
-
-        target_doc = matches[0]
-        raw_role = target_doc.get("role", "")
-        actual_role = str(raw_role).strip().lower()
-        if actual_role not in ALLOWED_CLINICIAN_ROLES:
-            allowed_display = ", ".join(sorted(ALLOWED_CLINICIAN_ROLES))
-            print(
-                f"ERROR: Refusing password reset — account '{TARGET_EMAIL}' has role "
-                f"'{actual_role or 'unknown'}'; expected one of: {allowed_display}."
-            )
-            return False
-
-        target_id = target_doc["_id"]
-        new_hash = hash_password(new_password)
-        now = datetime.utcnow()
-
-        update_result = await users_col.update_one(
-            {"_id": target_id, "email": TARGET_EMAIL, "role": raw_role},
-            {"$set": {"hashed_password": new_hash, "updated_at": now}},
-        )
-
-        if update_result.matched_count != 1 or update_result.modified_count != 1:
-            print("ERROR: Password update did not modify the target record as expected.")
-            return False
-
-        updated_doc = await users_col.find_one(
-            {"_id": target_id},
-            {"_id": 1, "email": 1, "role": 1, "is_active": 1, "status": 1, "hashed_password": 1},
-        )
-        if updated_doc is None:
-            print("ERROR: Target account could not be re-read after update.")
-            return False
-
-        if not verify_password(new_password, updated_doc.get("hashed_password", "")):
-            print("ERROR: Password verification check failed after update.")
-            return False
-
-        print(
-            "Password reset and verified successfully for physiotherapist account: "
-            f"id={updated_doc['_id']}, "
-            f"email={updated_doc.get('email')}, "
-            f"role={updated_doc.get('role')}, "
-            f"is_active={updated_doc.get('is_active')}, "
-            f"status={updated_doc.get('status')}"
-        )
-        return True
+            return True
     except Exception as exc:
-        print(f"ERROR: Password reset failed safely: {sanitize_connection_error(exc)}")
+        print(f"ERROR: Password reset failed safely: {sanitize_postgres_error(exc)}")
         return False
     finally:
         try:
-            await db_manager.disconnect()
+            await pg_manager.disconnect()
         except Exception:
             pass
 

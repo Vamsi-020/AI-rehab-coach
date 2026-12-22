@@ -1,4 +1,4 @@
-"""Rehabilitation session service layer.
+"""Rehabilitation session service layer (SQLAlchemy 2.x Async PostgreSQL).
 
 Handles creating and retrieving session records for patients with:
 - Patient ownership verification (patient role + assignment ownership when linked)
@@ -7,72 +7,73 @@ Handles creating and retrieving session records for patients with:
 - Idempotency key deduplication (prevents duplicate submissions)
 """
 
-import asyncio
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
+import uuid
 
-from bson import ObjectId
 from fastapi import HTTPException, status
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.app.database.collections import Collections
-from backend.app.database.connection import db_manager
+from backend.app.database.pg_helpers import (
+    ensure_aware_utc,
+    is_valid_entity_id,
+    open_pg_session,
+    resolve_orm_by_id,
+    resolve_user_orm,
+)
 from backend.app.models.notification import NotificationType
+from backend.app.models.sql_models import (
+    ExerciseAssignmentORM,
+    ExerciseORM,
+    PatientORM,
+    RehabilitationSessionORM,
+    UserORM,
+)
 from backend.app.models.user import UserRole
 from backend.app.schemas.session import SessionCreateRequest, SessionResponse
 from backend.app.services import notification_service
-from backend.app.services.exercise_service import INACTIVE_EXERCISE_SLUGS, is_exercise_active
+from backend.app.services.exercise_service import (
+    INACTIVE_EXERCISE_SLUGS,
+    find_exercise_orm,
+    is_exercise_active,
+)
 
 
-def _session_doc_to_response(doc: dict) -> SessionResponse:
-    """Convert a raw MongoDB session document to :class:`SessionResponse`."""
-    raw_acc = doc.get("average_form_accuracy_pct")
+def _session_orm_to_response(row: RehabilitationSessionORM) -> SessionResponse:
+    """Convert a RehabilitationSessionORM row to :class:`SessionResponse`."""
+    raw_acc = row.average_form_accuracy_pct
+    exercise_ref = str(row.exercise_id) if row.exercise_id else str(row.exercise_slug or "")
     return SessionResponse(
-        id=str(doc["_id"]),
-        patient_id=str(doc["patient_id"]),
-        exercise_id=str(doc["exercise_id"]),
-        exercise_slug=doc.get("exercise_slug"),
-        exercise_name=doc.get("exercise_name", ""),
-        assignment_id=str(doc["assignment_id"]) if doc.get("assignment_id") else None,
-        sets_completed=int(doc.get("sets_completed", 0) or 0),
-        reps_completed=int(doc.get("reps_completed", 0) or 0),
-        duration_seconds=int(doc.get("duration_seconds", 0) or 0),
+        id=str(row.id),
+        patient_id=str(row.patient_user_id),
+        exercise_id=exercise_ref,
+        exercise_slug=row.exercise_slug,
+        exercise_name=row.exercise_name or "",
+        assignment_id=str(row.assignment_id) if row.assignment_id else None,
+        sets_completed=int(row.sets_completed or 0),
+        reps_completed=int(row.reps_completed or 0),
+        duration_seconds=int(row.duration_seconds or 0),
         average_form_accuracy_pct=round(float(raw_acc), 1) if raw_acc is not None else None,
-        peak_angle_degrees=doc.get("peak_angle_degrees"),
-        compensation_flags=list(doc.get("compensation_flags") or []),
-        client_session_id=doc.get("client_session_id"),
-        notes=doc.get("notes"),
-        created_at=doc["created_at"],
+        peak_angle_degrees=row.peak_angle_degrees,
+        compensation_flags=list(row.compensation_flags or []),
+        client_session_id=row.client_session_id,
+        notes=row.notes,
+        created_at=ensure_aware_utc(row.created_at) or datetime.now(timezone.utc),
     )
 
 
-def _require_collection():
-    """Return sessions collection or raise HTTP 503."""
-    col = db_manager.get_collection(Collections.REHABILITATION_SESSIONS)
-    if col is None:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Database is currently unavailable. Please try again later.",
-        )
-    return col
-
-
-def _patient_id_variants(patient_user_id: str, patient_doc: Optional[Dict[str, Any]] = None) -> List[Any]:
-    variants: List[Any] = [patient_user_id]
-    if ObjectId.is_valid(patient_user_id):
-        variants.append(ObjectId(patient_user_id))
-    if patient_doc and patient_doc.get("_id"):
-        variants.append(patient_doc["_id"])
-        variants.append(str(patient_doc["_id"]))
-    return variants
-
-
-async def _validate_exercise_reference(payload: SessionCreateRequest) -> Optional[Dict[str, Any]]:
+async def _validate_exercise_reference(
+    db: AsyncSession,
+    payload: SessionCreateRequest,
+) -> Optional[ExerciseORM]:
     """Resolve and validate the referenced exercise against active catalog records."""
     raw_slug = str(payload.exercise_slug or "").strip().lower()
     raw_id = str(payload.exercise_id or "").strip().lower()
 
-    exercises_col = db_manager.get_collection(Collections.EXERCISES)
-    if exercises_col is None:
+    total_catalog = int((await db.execute(select(func.count(ExerciseORM.id)))).scalar_one() or 0)
+    if total_catalog == 0:
         if raw_slug in INACTIVE_EXERCISE_SLUGS or raw_id in INACTIVE_EXERCISE_SLUGS:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -80,26 +81,11 @@ async def _validate_exercise_reference(payload: SessionCreateRequest) -> Optiona
             )
         return None
 
-    total_catalog = await exercises_col.count_documents({})
-    if total_catalog == 0:
-        total_active = await exercises_col.count_documents({"is_active": True})
-        if total_active == 0:
-            if raw_slug in INACTIVE_EXERCISE_SLUGS or raw_id in INACTIVE_EXERCISE_SLUGS:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Exercise '{payload.exercise_slug or payload.exercise_id}' is currently inactive and cannot start new sessions.",
-                )
-            return None
+    ex_row = await find_exercise_orm(db, payload.exercise_id)
+    if ex_row is None and payload.exercise_slug:
+        ex_row = await find_exercise_orm(db, payload.exercise_slug)
 
-    or_filters: List[Dict[str, Any]] = []
-    if ObjectId.is_valid(payload.exercise_id):
-        or_filters.append({"_id": ObjectId(payload.exercise_id)})
-    or_filters.append({"slug": payload.exercise_id})
-    if payload.exercise_slug:
-        or_filters.append({"slug": payload.exercise_slug})
-
-    ex_doc = await exercises_col.find_one({"$or": or_filters})
-    if ex_doc is None:
+    if ex_row is None:
         if raw_slug in INACTIVE_EXERCISE_SLUGS or raw_id in INACTIVE_EXERCISE_SLUGS:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -109,93 +95,97 @@ async def _validate_exercise_reference(payload: SessionCreateRequest) -> Optiona
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Referenced exercise '{payload.exercise_slug or payload.exercise_id}' was not found in the active exercise catalog.",
         )
-    if not is_exercise_active(ex_doc, payload.exercise_slug or payload.exercise_id):
+
+    if not is_exercise_active(ex_row, payload.exercise_slug or payload.exercise_id):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Exercise '{ex_doc.get('name') or payload.exercise_slug or payload.exercise_id}' is currently inactive and cannot start new sessions.",
+            detail=f"Exercise '{ex_row.name or payload.exercise_slug or payload.exercise_id}' is currently inactive and cannot start new sessions.",
         )
-    return ex_doc
+    return ex_row
 
 
-async def _validate_assignment_ownership(patient_user_id: str, assignment_id: str) -> Optional[Dict[str, Any]]:
+async def _validate_assignment_ownership(
+    db: AsyncSession,
+    patient_uuid: uuid.UUID,
+    assignment_id: str,
+) -> ExerciseAssignmentORM:
     """Verify a linked assignment exists and belongs to the authenticated patient."""
-    if not ObjectId.is_valid(assignment_id):
+    if not is_valid_entity_id(assignment_id):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid assignment_id format.",
         )
-    assignments_col = db_manager.get_collection(Collections.EXERCISE_ASSIGNMENTS)
-    if assignments_col is None:
-        return None
 
-    asgn_doc = await assignments_col.find_one({"_id": ObjectId(assignment_id)})
-    if asgn_doc is None:
+    asgn_row = await resolve_orm_by_id(db, ExerciseAssignmentORM, assignment_id)
+    if asgn_row is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Referenced exercise assignment was not found.",
         )
 
-    patients_col = db_manager.get_collection(Collections.PATIENTS)
-    patient_doc = None
-    if patients_col is not None:
-        p_filter: List[Dict[str, Any]] = [{"user_id": patient_user_id}]
-        if ObjectId.is_valid(patient_user_id):
-            p_filter.append({"user_id": ObjectId(patient_user_id)})
-        patient_doc = await patients_col.find_one({"$or": p_filter})
-
-    allowed_ids = {str(v) for v in _patient_id_variants(patient_user_id, patient_doc)}
-    if str(asgn_doc.get("patient_id")) not in allowed_ids:
+    if asgn_row.patient_user_id != patient_uuid:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access forbidden: You cannot log a session against another patient's prescription.",
         )
-    return asgn_doc
+    return asgn_row
 
 
-async def _emit_session_notifications(patient_user_id: str, session_doc: Dict[str, Any]) -> None:
+async def _emit_session_notifications(
+    db: AsyncSession,
+    patient_uuid: uuid.UUID,
+    session_row: RehabilitationSessionORM,
+) -> None:
     """Safely send deduplicated session completion alerts and evaluate milestones."""
     try:
-        if db_manager.get_collection(Collections.NOTIFICATIONS) is None:
-            return
-        ex_name = session_doc.get("exercise_name") or session_doc.get("exercise_slug") or "Rehabilitation Exercise"
-        reps = int(session_doc.get("reps_completed", 0) or 0)
-        sets = int(session_doc.get("sets_completed", 0) or 0)
-        sid = str(session_doc["_id"])
+        ex_name = session_row.exercise_name or session_row.exercise_slug or "Rehabilitation Exercise"
+        reps = int(session_row.reps_completed or 0)
+        sets = int(session_row.sets_completed or 0)
+        sid = str(session_row.id)
+        patient_uid_str = str(patient_uuid)
 
         if reps > 0:
             await notification_service.create_notification(
-                recipient_user_id=patient_user_id,
+                recipient_user_id=patient_uid_str,
                 notification_type=NotificationType.SESSION_COMPLETED,
                 title=f"Session Recorded — {ex_name}",
                 message=f"Completed {sets} set(s) and {reps} repetition(s) for {ex_name}.",
                 action_url="#progress",
                 event_key=f"session:{sid}:completed:patient",
+                session=db,
             )
 
-            patients_col = db_manager.get_collection(Collections.PATIENTS)
-            if patients_col is not None:
-                p_filter: List[Dict[str, Any]] = [{"user_id": patient_user_id}]
-                if ObjectId.is_valid(patient_user_id):
-                    p_filter.append({"user_id": ObjectId(patient_user_id)})
-                patient_profile = await patients_col.find_one({"$or": p_filter})
-                therapist_uid = str(patient_profile.get("assigned_therapist_id") or "") if patient_profile else ""
-                if therapist_uid and therapist_uid != patient_user_id:
-                    users_col = db_manager.get_collection(Collections.USERS)
-                    p_name = "Assigned Patient"
-                    if users_col is not None and ObjectId.is_valid(patient_user_id):
-                        u_doc = await users_col.find_one({"_id": ObjectId(patient_user_id)}, {"full_name": 1})
-                        if u_doc and u_doc.get("full_name"):
-                            p_name = str(u_doc["full_name"])
-                    await notification_service.create_notification(
-                        recipient_user_id=therapist_uid,
-                        notification_type=NotificationType.SESSION_COMPLETED,
-                        title=f"Patient Session Completed — {p_name}",
-                        message=f"{p_name} logged {ex_name}: {sets} set(s), {reps} rep(s).",
-                        action_url="#physio-dashboard",
-                        event_key=f"session:{sid}:completed:therapist",
+            patient_profile = (
+                await db.execute(
+                    select(PatientORM).where(PatientORM.user_id == patient_uuid)
+                )
+            ).scalar_one_or_none()
+            if (
+                patient_profile is not None
+                and patient_profile.assigned_therapist_user_id is not None
+                and patient_profile.assigned_therapist_user_id != patient_uuid
+            ):
+                p_user = (
+                    await db.execute(
+                        select(UserORM).where(UserORM.id == patient_uuid)
                     )
+                ).scalar_one_or_none()
+                p_name = p_user.full_name if p_user and p_user.full_name else "Assigned Patient"
+                await notification_service.create_notification(
+                    recipient_user_id=str(patient_profile.assigned_therapist_user_id),
+                    notification_type=NotificationType.SESSION_COMPLETED,
+                    title=f"Patient Session Completed — {p_name}",
+                    message=f"{p_name} logged {ex_name}: {sets} set(s), {reps} rep(s).",
+                    action_url="#physio-dashboard",
+                    event_key=f"session:{sid}:completed:therapist",
+                    session=db,
+                )
 
-        await notification_service.evaluate_recovery_milestones(patient_user_id, session_doc)
+        await notification_service.evaluate_recovery_milestones(
+            patient_uid_str,
+            session_row,
+            session=db,
+        )
     except Exception:
         pass
 
@@ -213,7 +203,7 @@ async def create_session(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Only patient accounts can log rehabilitation workout sessions.",
             )
-        resolved_patient_id = str(current_user["_id"])
+        resolved_patient_id = str(current_user.get("_id") or current_user.get("id"))
     elif patient_id:
         resolved_patient_id = patient_id
     else:
@@ -233,76 +223,105 @@ async def create_session(
             detail="Cannot save an empty session with no repetitions or movement metrics detected.",
         )
 
-    collection = _require_collection()
-
-    # Idempotency deduplication by client_session_id
-    if payload.client_session_id:
-        existing = await collection.find_one(
-            {
-                "patient_id": resolved_patient_id,
-                "client_session_id": payload.client_session_id,
-            }
-        )
-        if existing is not None:
-            return _session_doc_to_response(existing)
-
-    # Validate assignment ownership if linked
-    if payload.assignment_id:
-        asgn_doc = await _validate_assignment_ownership(resolved_patient_id, payload.assignment_id)
-        if asgn_doc and not is_exercise_active(None, asgn_doc.get("exercise_slug")):
+    async with open_pg_session() as db:
+        patient_user = await resolve_user_orm(db, resolved_patient_id)
+        if patient_user is None:
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="This prescribed exercise is currently inactive and cannot start new sessions.",
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Patient user account not found.",
             )
+        patient_uuid = patient_user.id
 
-    # Validate exercise reference against catalog when available
-    ex_doc = await _validate_exercise_reference(payload)
+        # Idempotency deduplication by client_session_id
+        if payload.client_session_id:
+            existing = (
+                await db.execute(
+                    select(RehabilitationSessionORM).where(
+                        RehabilitationSessionORM.patient_user_id == patient_uuid,
+                        RehabilitationSessionORM.client_session_id == payload.client_session_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if existing is not None:
+                return _session_orm_to_response(existing)
 
-    resolved_exercise_id = str(ex_doc["_id"]) if ex_doc else payload.exercise_id
-    resolved_exercise_slug = ex_doc.get("slug") if ex_doc else (payload.exercise_slug or payload.exercise_id)
-    resolved_exercise_name = ex_doc.get("name") if ex_doc else payload.exercise_name
+        # Validate exercise reference against catalog when seeded
+        ex_row = await _validate_exercise_reference(db, payload)
 
-    now = datetime.utcnow()
-    doc = {
-        "_id": ObjectId(),
-        "patient_id": resolved_patient_id,
-        "exercise_id": resolved_exercise_id,
-        "exercise_slug": resolved_exercise_slug,
-        "exercise_name": resolved_exercise_name,
-        "assignment_id": payload.assignment_id,
-        "sets_completed": payload.sets_completed,
-        "reps_completed": payload.reps_completed,
-        "duration_seconds": payload.duration_seconds,
-        "average_form_accuracy_pct": payload.average_form_accuracy_pct,
-        "peak_angle_degrees": payload.peak_angle_degrees,
-        "compensation_flags": list(payload.compensation_flags or []),
-        "client_session_id": payload.client_session_id,
-        "notes": payload.notes,
-        "created_at": now,
-        "updated_at": now,
-    }
+        # Validate assignment ownership if linked (honoring DB catalog active status)
+        asgn_row: Optional[ExerciseAssignmentORM] = None
+        if payload.assignment_id:
+            asgn_row = await _validate_assignment_ownership(db, patient_uuid, payload.assignment_id)
+            if asgn_row.exercise_slug and not is_exercise_active(ex_row, asgn_row.exercise_slug):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="This prescribed exercise is currently inactive and cannot start new sessions.",
+                )
 
-    await collection.insert_one(doc)
+        resolved_exercise_uuid = ex_row.id if ex_row is not None else None
+        resolved_exercise_slug = ex_row.slug if ex_row is not None else (payload.exercise_slug or payload.exercise_id)
+        resolved_exercise_name = ex_row.name if ex_row is not None else payload.exercise_name
 
-    # Trigger session completion alerts & recovery milestone evaluation in background (non-blocking)
-    try:
-        asyncio.create_task(
-            _emit_session_notifications(resolved_patient_id, doc)
+        now = datetime.now(timezone.utc)
+        session_row = RehabilitationSessionORM(
+            id=uuid.uuid4(),
+            patient_user_id=patient_uuid,
+            exercise_id=resolved_exercise_uuid,
+            assignment_id=asgn_row.id if asgn_row is not None else None,
+            exercise_slug=resolved_exercise_slug,
+            exercise_name=resolved_exercise_name or "",
+            started_at=now,
+            completed_at=now,
+            sets_completed=int(payload.sets_completed),
+            reps_completed=int(payload.reps_completed),
+            duration_seconds=int(payload.duration_seconds),
+            average_form_accuracy_pct=payload.average_form_accuracy_pct,
+            peak_angle_degrees=payload.peak_angle_degrees,
+            max_angle_achieved=float(payload.peak_angle_degrees or 0.0),
+            min_angle_achieved=0.0,
+            compensation_flags=list(payload.compensation_flags or []),
+            is_completed=int(payload.reps_completed) > 0,
+            client_session_id=payload.client_session_id,
+            notes=payload.notes,
+            created_at=now,
+            updated_at=now,
         )
-    except Exception:  # pragma: no cover
-        pass
+        try:
+            async with db.begin_nested():
+                db.add(session_row)
+                await db.flush()
+            await db.refresh(session_row)
+        except IntegrityError:
+            if payload.client_session_id:
+                existing = (
+                    await db.execute(
+                        select(RehabilitationSessionORM).where(
+                            RehabilitationSessionORM.patient_user_id == patient_uuid,
+                            RehabilitationSessionORM.client_session_id == payload.client_session_id,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if existing is not None:
+                    return _session_orm_to_response(existing)
+            raise
 
-    return _session_doc_to_response(doc)
+        await _emit_session_notifications(db, patient_uuid, session_row)
+        return _session_orm_to_response(session_row)
 
 
 async def list_sessions(patient_id: str, limit: int = 20) -> List[SessionResponse]:
     """Return the most recent sessions for a given patient."""
-    collection = _require_collection()
+    async with open_pg_session() as db:
+        user = await resolve_user_orm(db, patient_id)
+        if user is None:
+            return []
 
-    cursor = (
-        collection.find({"patient_id": patient_id})
-        .sort("created_at", -1)
-        .limit(limit)
-    )
-    docs = await cursor.to_list(length=limit)
-    return [_session_doc_to_response(doc) for doc in docs]
+        rows = (
+            await db.execute(
+                select(RehabilitationSessionORM)
+                .where(RehabilitationSessionORM.patient_user_id == user.id)
+                .order_by(RehabilitationSessionORM.created_at.desc())
+                .limit(limit)
+            )
+        ).scalars().all()
+        return [_session_orm_to_response(row) for row in rows]

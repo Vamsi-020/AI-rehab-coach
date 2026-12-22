@@ -1,8 +1,8 @@
-"""Health check endpoint routes."""
+"""Health check endpoint routes (PostgreSQL primary)."""
 
 from fastapi import APIRouter
 from backend.app.core.config import settings
-from backend.app.database.connection import db_manager
+from backend.app.database.pg_connection import pg_manager
 from backend.app.schemas.health import DatabaseHealth, HealthResponse
 
 router = APIRouter(tags=["Health"])
@@ -12,7 +12,7 @@ def _sanitize_health_details(db_health_info: dict) -> str:
     """Redact internal host/exception diagnostics from unauthenticated production health checks."""
     if settings.ENVIRONMENT.strip().lower() == "production":
         return (
-            "MongoDB cluster connected"
+            "PostgreSQL database connected"
             if db_health_info.get("status") == "connected"
             else "Database connectivity check failed"
         )
@@ -23,11 +23,11 @@ def _sanitize_health_details(db_health_info: dict) -> str:
     "/health",
     response_model=HealthResponse,
     summary="Application & Database Health Check",
-    description="Returns the operational status, environment, version, and MongoDB connection status.",
+    description="Returns the operational status, environment, version, and primary PostgreSQL connection status.",
 )
 async def get_health_status() -> HealthResponse:
-    """Return backend operational and database health status."""
-    db_health_info = await db_manager.check_health()
+    """Return backend operational and primary PostgreSQL database health status."""
+    db_health_info = await pg_manager.check_health()
     db_health = DatabaseHealth(
         status=db_health_info["status"],
         database=db_health_info["database"],
@@ -47,13 +47,29 @@ async def get_health_status() -> HealthResponse:
     "/health/db",
     response_model=DatabaseHealth,
     summary="Database Connection Health Check",
-    description="Returns dedicated MongoDB connection status and cluster ping details.",
+    description="Returns primary PostgreSQL / Supabase connection status without exposing credentials.",
 )
 async def get_db_health_status() -> DatabaseHealth:
-    """Return live database health check."""
-    db_health_info = await db_manager.check_health()
+    """Return live primary database health check."""
+    db_health_info = await pg_manager.check_health()
     return DatabaseHealth(
         status=db_health_info["status"],
         database=db_health_info["database"],
         details=_sanitize_health_details(db_health_info),
+    )
+
+
+@router.get(
+    "/health/db/postgres",
+    response_model=DatabaseHealth,
+    summary="PostgreSQL / Supabase Connection Health Check",
+    description="Returns PostgreSQL / Supabase connectivity status without exposing credentials.",
+)
+async def get_postgres_health_status() -> DatabaseHealth:
+    """Return live PostgreSQL / Supabase database health check."""
+    pg_health = await pg_manager.check_health()
+    return DatabaseHealth(
+        status=pg_health["status"],
+        database=pg_health["database"],
+        details=_sanitize_health_details(pg_health),
     )

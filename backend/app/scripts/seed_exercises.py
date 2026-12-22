@@ -1,19 +1,21 @@
-"""One-shot exercise seeder script.
+"""One-shot exercise seeder script (PostgreSQL / SQLAlchemy 2.x).
 
-Seeds the 6 exercises from the Phase 2 frontend into MongoDB.
+Seeds the 6 canonical exercises into the PostgreSQL ``exercises`` table.
 Run from the repository root with the venv active:
 
     python -m backend.app.scripts.seed_exercises
 
-Idempotent: checks existing slugs/names and uses $setOnInsert so it never
-creates duplicate exercises or overwrites/deletes existing data.
+Idempotent: checks existing slugs/names and never duplicates or overwrites data.
 """
 
 import asyncio
 from datetime import datetime, timezone
+import uuid
 
-from backend.app.database.connection import db_manager
-from backend.app.database.collections import Collections
+from sqlalchemy import or_, select
+
+from backend.app.database.pg_connection import pg_manager
+from backend.app.models.sql_models import ExerciseORM
 
 EXERCISES = [
     {
@@ -146,84 +148,98 @@ EXERCISES = [
 
 
 async def seed() -> None:
-    """Connect to MongoDB and insert missing exercises without duplicating or overwriting data."""
-    print("Connecting to MongoDB...")
-    await db_manager.connect()
+    """Connect to PostgreSQL and insert missing exercises without duplicating or overwriting data."""
+    print("Connecting to PostgreSQL...")
+    connected = await pg_manager.connect()
+    if not connected:
+        print("ERROR: Could not connect to PostgreSQL — check DATABASE_URL configuration.")
+        return
 
     try:
-        col = db_manager.get_collection(Collections.EXERCISES)
-        if col is None:
-            print("ERROR: Could not get exercises collection — database is currently unreachable.")
-            return
-
         inserted = 0
         skipped = 0
         now = datetime.now(timezone.utc)
 
-        for ex in EXERCISES:
-            slug = ex["slug"]
-            existing = await col.find_one({"$or": [{"slug": slug}, {"name": ex["name"]}]})
-            if existing is not None:
-                skipped += 1
-                print(f"  [SKIP] {slug} (already exists)")
-                continue
+        async with pg_manager.session() as db:
+            for ex in EXERCISES:
+                slug = ex["slug"]
+                res = await db.execute(
+                    select(ExerciseORM).where(
+                        or_(ExerciseORM.slug == slug, ExerciseORM.name == ex["name"])
+                    )
+                )
+                existing = res.scalar_one_or_none()
+                if existing is not None:
+                    skipped += 1
+                    print(f"  [SKIP] {slug} (already exists)")
+                    continue
 
-            result = await col.update_one(
-                {"slug": slug},
-                {
-                    "$setOnInsert": {
-                        **ex,
-                        "created_at": now,
-                        "updated_at": now,
-                    }
-                },
-                upsert=True,
-            )
-            if result.upserted_id:
+                row = ExerciseORM(
+                    id=uuid.uuid4(),
+                    slug=ex["slug"],
+                    name=ex["name"],
+                    category=ex["category"],
+                    category_key=ex["category_key"],
+                    description=ex["description"],
+                    target_joint=ex["target_joint"],
+                    difficulty=ex["difficulty"],
+                    target_angle_min=ex["target_angle_min"],
+                    target_angle_max=ex["target_angle_max"],
+                    target_hold_seconds=ex["target_hold_seconds"],
+                    default_sets=ex["default_sets"],
+                    default_reps=ex["default_reps"],
+                    technique_tips=list(ex["technique_tips"]),
+                    safety_precautions=[],
+                    supported_sides=["left", "right"],
+                    ai_configured=True,
+                    is_active=bool(ex.get("is_active", True)),
+                    created_at=now,
+                    updated_at=now,
+                )
+                db.add(row)
                 inserted += 1
                 print(f"  [INSERT] {slug}")
-            else:
-                skipped += 1
-                print(f"  [SKIP] {slug} (already exists)")
 
         print(f"\nDone. {inserted} inserted, {skipped} skipped (existing data preserved).")
     finally:
-        await db_manager.disconnect()
+        await pg_manager.disconnect()
 
 
 async def sync_exercise_activation() -> None:
-    """Connect to MongoDB and sync reversible is_active status for existing exercises."""
-    print("Connecting to MongoDB...")
-    await db_manager.connect()
+    """Connect to PostgreSQL and sync reversible is_active status for existing exercises."""
+    print("Connecting to PostgreSQL...")
+    connected = await pg_manager.connect()
+    if not connected:
+        print("ERROR: Could not connect to PostgreSQL — check DATABASE_URL configuration.")
+        return
 
     try:
-        col = db_manager.get_collection(Collections.EXERCISES)
-        if col is None:
-            print("ERROR: Could not get exercises collection — database is currently unreachable.")
-            return
-
         updated = 0
         skipped = 0
         now = datetime.now(timezone.utc)
 
-        for ex in EXERCISES:
-            slug = ex["slug"]
-            existing = await col.find_one({"$or": [{"slug": slug}, {"name": ex["name"]}]})
-            desired_active = bool(ex.get("is_active", True))
-            if existing is not None and existing.get("is_active", True) != desired_active:
-                await col.update_one(
-                    {"_id": existing["_id"]},
-                    {"$set": {"is_active": desired_active, "updated_at": now}},
+        async with pg_manager.session() as db:
+            for ex in EXERCISES:
+                slug = ex["slug"]
+                res = await db.execute(
+                    select(ExerciseORM).where(
+                        or_(ExerciseORM.slug == slug, ExerciseORM.name == ex["name"])
+                    )
                 )
-                updated += 1
-                print(f"  [SYNC] {slug} -> is_active={desired_active}")
-            else:
-                skipped += 1
-                print(f"  [SKIP] {slug} (is_active={desired_active})")
+                existing = res.scalar_one_or_none()
+                desired_active = bool(ex.get("is_active", True))
+                if existing is not None and bool(existing.is_active) != desired_active:
+                    existing.is_active = desired_active
+                    existing.updated_at = now
+                    updated += 1
+                    print(f"  [SYNC] {slug} -> is_active={desired_active}")
+                else:
+                    skipped += 1
+                    print(f"  [SKIP] {slug} (is_active={desired_active})")
 
         print(f"\nDone. {updated} activation-synced, {skipped} unchanged.")
     finally:
-        await db_manager.disconnect()
+        await pg_manager.disconnect()
 
 
 if __name__ == "__main__":

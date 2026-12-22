@@ -201,6 +201,74 @@ test('Telugu TTS speaks genuine Telugu text when te-IN voice exists on device', 
   assert.ok(/[\u0C00-\u0C7F]/.test(runtime.spoken[0].text));
 });
 
+test('Active glute-bridge-pelvic-tilt exercise emits Telugu cues and async voiceschanged picks up te-IN voice', () => {
+  const gluteCuesTe = getVoiceCuesForExercise('glute-bridge-pelvic-tilt', 'te', {
+    exerciseIsActive: true,
+  });
+  assert.ok(gluteCuesTe && /[\u0C00-\u0C7F]/.test(gluteCuesTe.prepare), 'glute-bridge-pelvic-tilt must return Telugu prepare cue');
+  assert.ok(/[\u0C00-\u0C7F]/.test(gluteCuesTe.moving), 'glute-bridge-pelvic-tilt must return Telugu moving cue');
+  assert.ok(
+    /[\u0C00-\u0C7F]/.test(resolvePostureCueText('Lift both hips evenly without tilting your pelvis.', 'glute-bridge-pelvic-tilt', 'te')),
+    'glute-bridge posture alert must resolve to Telugu cue'
+  );
+
+  // Simulate Chrome/Edge asynchronous voiceschanged population
+  let voices = [];
+  const listeners = {};
+  const spoken = [];
+  class MockUtt {
+    constructor(text) {
+      this.text = text;
+      this.lang = '';
+      this.voice = null;
+    }
+  }
+  const asyncRuntime = {
+    SpeechSynthesisUtterance: MockUtt,
+    speechSynthesis: {
+      speaking: false,
+      pending: false,
+      getVoices: () => voices,
+      speak: (u) => {
+        spoken.push(u);
+      },
+      cancel: () => {},
+      addEventListener: (ev, fn) => {
+        listeners[ev] = listeners[ev] || [];
+        listeners[ev].push(fn);
+      },
+      removeEventListener: () => {},
+    },
+  };
+
+  let latestAvail = null;
+  const engine = createVoiceGuidanceEngine('glute-bridge-pelvic-tilt', {
+    runtime: asyncRuntime,
+    exerciseIsActive: true,
+    languageMode: 'te',
+    onAvailabilityChange: (avail) => {
+      latestAvail = avail;
+    },
+  });
+  assert.strictEqual(latestAvail.teAvailable, false);
+
+  // Now browser asynchronously loads te-IN voice and dispatches voiceschanged
+  voices = [{ name: 'Microsoft Shruti Online (Natural) - Telugu (India)', lang: 'te-IN', localService: false }];
+  (listeners.voiceschanged || []).forEach((fn) => fn());
+  assert.strictEqual(latestAvail.teAvailable, true);
+
+  engine.setEnabled(true, { announceOnEnable: true, now: 3000 });
+  assert.strictEqual(spoken.length, 1);
+  assert.strictEqual(spoken[0].lang, 'te-IN');
+  assert.ok(/[\u0C00-\u0C7F]/.test(spoken[0].text), 'Async te-IN voice must receive Telugu text');
+
+  engine.repeatLastInstruction(4500);
+  assert.strictEqual(spoken.length, 2);
+  assert.strictEqual(spoken[1].lang, 'te-IN');
+  assert.ok(/[\u0C00-\u0C7F]/.test(spoken[1].text));
+  engine.dispose();
+});
+
 // 3. Priority, Safety Interrupts, Echo Prevention & Rate/Volume Bounds
 test('Safety alerts interrupt lower-priority phase speech immediately and honor speed/volume bounds', () => {
   const runtime = createMockTtsRuntime([{ name: 'EN Voice', lang: 'en-US' }]);

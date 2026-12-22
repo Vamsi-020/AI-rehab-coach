@@ -7,6 +7,11 @@ motor>=3.7.0
 pymongo>=4.9.0
 dnspython>=2.7.0
 certifi>=2024.0.0
+# PostgreSQL / Supabase (SQLAlchemy 2.x + psycopg + Alembic)
+sqlalchemy[asyncio]>=2.0.30
+psycopg[binary]>=3.2.0
+alembic>=1.13.0
+aiosqlite>=0.20.0
 httpx>=0.27.0
 pytest>=8.0.0
 pytest-anyio>=0.0.0

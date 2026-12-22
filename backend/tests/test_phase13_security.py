@@ -1,78 +1,24 @@
-"""Phase 13 — Comprehensive Security & Privacy Audit Regression Tests.
+"""Phase 13 — Comprehensive Security & Privacy Audit Regression Tests (PostgreSQL)."""
 
-Covers:
-1. Unauthenticated access (401) across protected endpoints
-2. Expired, missing-claim, tampered, and pre-password-change JWT rejection (401)
-3. Role-based access control & privilege escalation prevention (Admin, Physiotherapist, Patient)
-4. Cross-patient & cross-physiotherapist isolation (403)
-5. Unauthorized prescription modifications & session submissions (403 / 422)
-6. Invalid MongoDB resource IDs handled safely (400)
-7. No password hashes, secrets, or internal collection names in API responses
-8. RateLimiterMiddleware User-Agent / X-Forwarded-For spoofing resistance
-9. Production Settings strict JWT_SECRET_KEY / CORS wildcard rejection & Cache-Control headers
-"""
-
-from datetime import datetime, timedelta
-from unittest.mock import AsyncMock, MagicMock, patch
+from datetime import datetime, timedelta, timezone
+import uuid
 
 import pytest
-from bson import ObjectId
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from jose import jwt
 
 from backend.app.core.config import Settings
 from backend.app.core.middleware import RateLimiterMiddleware
-from backend.app.core.security import ALGORITHM, create_access_token, hash_password
+from backend.app.core.security import ALGORITHM, create_access_token
 from backend.app.factory import create_application
+from backend.tests.pg_test_utils import make_auth_headers, use_pg_test_db
 
 app = create_application()
 client = TestClient(app, raise_server_exceptions=False)
 
 
-def _make_user(role: str, email: str = None, **extra) -> dict:
-    uid = ObjectId()
-    return {
-        "_id": uid,
-        "full_name": f"Test {role.title()}",
-        "name": f"Test {role.title()}",
-        "email": email or f"{role}-{str(uid)[-4:]}@clinic.org",
-        "hashed_password": hash_password("StrongPass123!"),
-        "role": role,
-        "status": "active",
-        "is_active": True,
-        "created_at": datetime.utcnow(),
-        "updated_at": datetime.utcnow(),
-        **extra,
-    }
-
-
-def _make_col(find_one_val=None, find_list=None, count_val=0):
-    col = MagicMock()
-    col.find_one = AsyncMock(return_value=find_one_val)
-    cursor = MagicMock()
-    cursor.to_list = AsyncMock(return_value=find_list or [])
-    cursor.sort.return_value = cursor
-    cursor.skip.return_value = cursor
-    cursor.limit.return_value = cursor
-    col.find.return_value = cursor
-    col.count_documents = AsyncMock(return_value=count_val)
-    col.insert_one = AsyncMock(return_value=MagicMock(inserted_id=ObjectId()))
-    col.update_one = AsyncMock(return_value=MagicMock(matched_count=1, modified_count=1))
-    return col
-
-
-def _auth_header(user_doc: dict) -> dict:
-    token = create_access_token(
-        subject=str(user_doc["_id"]),
-        extra_claims={"role": user_doc["role"], "email": user_doc["email"]},
-    )
-    return {"Authorization": f"Bearer {token}"}
-
-
 class TestAuthenticationAndTokenSecurity:
-    """1, 2, 3: Unauthenticated, expired, invalid, and pre-reset JWT rejection."""
-
     @pytest.mark.parametrize(
         "method,url",
         [
@@ -104,236 +50,224 @@ class TestAuthenticationAndTokenSecurity:
         assert res.status_code == 401, f"{method} {url} returned {res.status_code}"
 
     def test_expired_and_tampered_jwt_rejected_with_401(self):
-        expired = create_access_token(subject=str(ObjectId()), expires_delta=timedelta(seconds=-10))
-        res_exp = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {expired}"})
-        assert res_exp.status_code == 401
+        expired = create_access_token(subject=str(uuid.uuid4()), expires_delta=timedelta(seconds=-10))
+        assert client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {expired}"}).status_code == 401
 
-        tampered = create_access_token(subject=str(ObjectId())) + "corrupted"
-        res_bad = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {tampered}"})
-        assert res_bad.status_code == 401
+        tampered = create_access_token(subject=str(uuid.uuid4())) + "corrupted"
+        assert client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {tampered}"}).status_code == 401
 
-        # Token missing 'exp' claim signed directly with secret must be rejected
         from backend.app.core.config import settings
-        no_exp = jwt.encode({"sub": str(ObjectId()), "type": "access"}, settings.JWT_SECRET_KEY, algorithm=ALGORITHM)
-        res_no_exp = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {no_exp}"})
-        assert res_no_exp.status_code == 401
 
-    @patch("backend.app.database.connection.db_manager.get_collection")
-    def test_token_issued_before_password_change_is_rejected(self, mock_get_col):
-        now = datetime.utcnow()
-        user = _make_user("patient", password_changed_at=now + timedelta(minutes=5))
-        mock_get_col.return_value = _make_col(find_one_val=user)
+        no_exp = jwt.encode({"sub": str(uuid.uuid4()), "type": "access"}, settings.JWT_SECRET_KEY, algorithm=ALGORITHM)
+        assert client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {no_exp}"}).status_code == 401
 
-        old_token = create_access_token(subject=str(user["_id"]))
-        res = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {old_token}"})
+    def test_token_issued_before_password_change_is_rejected(self):
+        with use_pg_test_db() as db:
+            future_reset = datetime.now(timezone.utc) + timedelta(minutes=5)
+            user = db.seed_user(email="pat@clinic.org", role="patient", password_changed_at=future_reset)
+            old_token = create_access_token(subject=str(user.id))
+            res = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {old_token}"})
         assert res.status_code == 401
 
-    @patch("backend.app.database.connection.db_manager.get_collection")
-    def test_login_does_not_leak_account_existence_or_password_hash(self, mock_get_col):
-        mock_get_col.return_value = _make_col(find_one_val=None)
-        res_missing = client.post(
-            "/api/v1/auth/login",
-            json={"email": "unknown@clinic.org", "password": "SomePassword123!"},
-        )
-        user = _make_user("patient", email="known@clinic.org")
-        mock_get_col.return_value = _make_col(find_one_val=user)
-        res_wrong = client.post(
-            "/api/v1/auth/login",
-            json={"email": "known@clinic.org", "password": "WrongPassword123!"},
-        )
+    def test_login_does_not_leak_account_existence_or_password_hash(self):
+        with use_pg_test_db() as db:
+            db.seed_user(email="known@clinic.org", role="patient", password="StrongPassword123!")
+            res_missing = client.post(
+                "/api/v1/auth/login",
+                json={"email": "unknown@clinic.org", "password": "SomePassword123!"},
+            )
+            res_wrong = client.post(
+                "/api/v1/auth/login",
+                json={"email": "known@clinic.org", "password": "WrongPassword123!"},
+            )
         assert res_missing.status_code == 401 and res_wrong.status_code == 401
         assert res_missing.json()["message"] == res_wrong.json()["message"]
 
 
 class TestRBACAndCrossTenantIsolation:
-    """4, 5, 6, 7, 8, 9, 10, 11: RBAC, patient isolation, physio isolation, role escalation."""
-
-    @patch("backend.app.database.connection.db_manager.get_collection")
-    def test_non_admin_blocked_from_admin_and_provisioning_endpoints(self, mock_get_col):
-        for role in ("patient", "physiotherapist", "therapist"):
-            actor = _make_user(role)
-            mock_get_col.return_value = _make_col(find_one_val=actor)
-            headers = _auth_header(actor)
-            assert client.get("/api/v1/admin/overview", headers=headers).status_code == 403
-            assert client.get("/api/v1/admin/users", headers=headers).status_code == 403
-            assert client.patch(f"/api/v1/admin/users/{ObjectId()}", json={"full_name": "X"}, headers=headers).status_code == 403
-            assert client.patch(
-                f"/api/v1/admin/patients/{ObjectId()}/assign",
-                json={"therapist_user_id": str(ObjectId())},
-                headers=headers,
-            ).status_code == 403
-            assert client.post(
-                "/api/v1/auth/admin/users",
-                json={
-                    "full_name": "Evil User",
-                    "email": "evil@clinic.org",
-                    "password": "Password123!",
-                    "role": "admin",
-                },
-                headers=headers,
-            ).status_code == 403
+    def test_non_admin_blocked_from_admin_and_provisioning_endpoints(self):
+        with use_pg_test_db() as db:
+            for role in ("patient", "physiotherapist", "therapist"):
+                actor = db.seed_user(email=f"{role}@clinic.org", role=role)
+                headers = make_auth_headers(actor)
+                assert client.get("/api/v1/admin/overview", headers=headers).status_code == 403
+                assert client.get("/api/v1/admin/users", headers=headers).status_code == 403
+                assert client.patch(f"/api/v1/admin/users/{uuid.uuid4()}", json={"full_name": "X"}, headers=headers).status_code == 403
+                assert (
+                    client.patch(
+                        f"/api/v1/admin/patients/{uuid.uuid4()}/assign",
+                        json={"therapist_user_id": str(uuid.uuid4())},
+                        headers=headers,
+                    ).status_code
+                    == 403
+                )
+                assert (
+                    client.post(
+                        "/api/v1/auth/admin/users",
+                        json={
+                            "full_name": "Evil User",
+                            "email": "evil@clinic.org",
+                            "password": "Password123!",
+                            "role": "admin",
+                        },
+                        headers=headers,
+                    ).status_code
+                    == 403
+                )
 
     @pytest.mark.parametrize("attempted_role", ["admin", "physiotherapist", "therapist"])
     def test_public_registration_rejects_privileged_roles(self, attempted_role):
-        res = client.post(
-            "/api/v1/auth/register",
-            json={
-                "full_name": "Escalation Attempt",
-                "email": "esc@clinic.org",
-                "password": "StrongPassword123!",
-                "role": attempted_role,
-            },
-        )
+        with use_pg_test_db():
+            res = client.post(
+                "/api/v1/auth/register",
+                json={
+                    "full_name": "Escalation Attempt",
+                    "email": "esc@clinic.org",
+                    "password": "StrongPassword123!",
+                    "role": attempted_role,
+                },
+            )
         assert res.status_code == 403
 
-    @patch("backend.app.database.connection.db_manager.get_collection")
-    def test_admin_user_update_rejects_role_field_escalation(self, mock_get_col):
-        admin = _make_user("admin")
-        mock_get_col.return_value = _make_col(find_one_val=admin)
-        res = client.patch(
-            f"/api/v1/admin/users/{ObjectId()}",
-            json={"role": "admin", "full_name": "Target User"},
-            headers=_auth_header(admin),
-        )
+    def test_admin_user_update_rejects_role_field_escalation(self):
+        with use_pg_test_db() as db:
+            admin = db.seed_user(email="admin@clinic.org", role="admin")
+            res = client.patch(
+                f"/api/v1/admin/users/{uuid.uuid4()}",
+                json={"role": "admin", "full_name": "Target User"},
+                headers=make_auth_headers(admin),
+            )
         assert res.status_code == 422
 
-    @patch("backend.app.database.connection.db_manager.get_collection")
-    def test_cross_physiotherapist_isolation(self, mock_get_col):
-        physio_a = _make_user("physiotherapist", email="physioa@clinic.org")
-        physio_b = _make_user("physiotherapist", email="physiob@clinic.org")
-        patient_c_id = ObjectId()
-        patient_c_profile = {
-            "_id": patient_c_id,
-            "user_id": ObjectId(),
-            "assigned_therapist_id": physio_b["_id"],
-        }
-        other_asgn_id = ObjectId()
-        other_asgn = {
-            "_id": other_asgn_id,
-            "patient_id": patient_c_id,
-            "therapist_id": physio_b["_id"],
-            "exercise_id": ObjectId(),
-            "exercise_slug": "shoulder-abduction-scapular",
-            "status": "active",
-        }
+    def test_cross_physiotherapist_isolation(self):
+        with use_pg_test_db() as db:
+            physio_a = db.seed_user(email="physioa@clinic.org", role="physiotherapist")
+            physio_b = db.seed_user(email="physiob@clinic.org", role="physiotherapist")
+            pat_c = db.seed_user(email="patc@clinic.org", role="patient")
+            prof_c = db.seed_patient(user_id=pat_c.id, assigned_therapist_user_id=physio_b.id)
+            ex = db.seed_exercise(slug="shoulder-abduction-scapular", name="Shoulder Abduction (Scapular Plane)")
+            other_asgn = db.seed_assignment(
+                patient_user_id=pat_c.id,
+                therapist_user_id=physio_b.id,
+                exercise_id=ex.id,
+                exercise_slug=ex.slug,
+                exercise_name=ex.name,
+            )
 
-        mock_get_col.side_effect = lambda name: {
-            "users": _make_col(find_one_val=physio_a),
-            "patients": _make_col(find_one_val=patient_c_profile),
-            "therapists": _make_col(find_one_val=None),
-            "exercise_assignments": _make_col(find_one_val=other_asgn),
-        }.get(name, _make_col())
+            headers = make_auth_headers(physio_a)
+            assert client.get(f"/api/v1/therapist/patients/{prof_c.id}/progress", headers=headers).status_code == 403
+            assert client.get(f"/api/v1/therapist/patients/{prof_c.id}/report/pdf", headers=headers).status_code == 403
+            assert (
+                client.post(
+                    f"/api/v1/therapist/patients/{prof_c.id}/notes",
+                    json={"note": "Unauthorized clinical note"},
+                    headers=headers,
+                ).status_code
+                == 403
+            )
+            assert client.get(f"/api/v1/assignments/{other_asgn.id}", headers=headers).status_code == 403
+            assert client.put(f"/api/v1/assignments/{other_asgn.id}", json={"prescribed_reps": 20}, headers=headers).status_code == 403
+            assert client.delete(f"/api/v1/assignments/{other_asgn.id}", headers=headers).status_code == 403
 
-        headers = _auth_header(physio_a)
-        assert client.get(f"/api/v1/therapist/patients/{patient_c_id}/progress", headers=headers).status_code == 403
-        assert client.get(f"/api/v1/therapist/patients/{patient_c_id}/report/pdf", headers=headers).status_code == 403
-        assert client.post(
-            f"/api/v1/therapist/patients/{patient_c_id}/notes",
-            json={"note": "Unauthorized clinical note"},
-            headers=headers,
-        ).status_code == 403
-        assert client.get(f"/api/v1/assignments/{other_asgn_id}", headers=headers).status_code == 403
-        assert client.put(f"/api/v1/assignments/{other_asgn_id}", json={"prescribed_reps": 20}, headers=headers).status_code == 403
-        assert client.delete(f"/api/v1/assignments/{other_asgn_id}", headers=headers).status_code == 403
+    def test_cross_patient_isolation_notifications_and_sessions(self):
+        with use_pg_test_db() as db:
+            patient_a = db.seed_user(email="pa@clinic.org", role="patient")
+            patient_b = db.seed_user(email="pb@clinic.org", role="patient")
+            physio = db.seed_user(email="pt@clinic.org", role="physiotherapist")
+            notif_b = db.seed_notification(recipient_user_id=patient_b.id)
+            ex = db.seed_exercise(slug="shoulder-abduction-scapular", name="Shoulder Abduction (Scapular Plane)")
+            asgn_b = db.seed_assignment(
+                patient_user_id=patient_b.id,
+                therapist_user_id=physio.id,
+                exercise_id=ex.id,
+                exercise_slug=ex.slug,
+                exercise_name=ex.name,
+            )
 
-    @patch("backend.app.database.connection.db_manager.get_collection")
-    def test_cross_patient_isolation_notifications_and_sessions(self, mock_get_col):
-        patient_a = _make_user("patient", email="pa@clinic.org")
-        patient_b = _make_user("patient", email="pb@clinic.org")
-        notif_b_id = ObjectId()
-        asgn_b_id = ObjectId()
+            headers = make_auth_headers(patient_a)
+            assert client.patch(f"/api/v1/notifications/{notif_b.id}/read", headers=headers).status_code == 403
+            assert (
+                client.post(
+                    "/api/v1/sessions",
+                    json={
+                        "exercise_id": "shoulder-abduction-scapular",
+                        "exercise_slug": "shoulder-abduction-scapular",
+                        "exercise_name": "Shoulder Abduction (Scapular Plane)",
+                        "assignment_id": str(asgn_b.id),
+                        "sets_completed": 1,
+                        "reps_completed": 10,
+                        "duration_seconds": 60,
+                    },
+                    headers=headers,
+                ).status_code
+                == 403
+            )
 
-        mock_get_col.side_effect = lambda name: {
-            "users": _make_col(find_one_val=patient_a),
-            "patients": _make_col(find_one_val={"_id": ObjectId(), "user_id": patient_a["_id"]}),
-            "notifications": _make_col(
-                find_one_val={"_id": notif_b_id, "recipient_user_id": patient_b["_id"], "is_read": False}
-            ),
-            "exercise_assignments": _make_col(
-                find_one_val={
-                    "_id": asgn_b_id,
-                    "patient_id": patient_b["_id"],
-                    "exercise_slug": "shoulder-abduction-scapular",
-                }
-            ),
-            "rehabilitation_sessions": _make_col(find_one_val=None),
-        }.get(name, _make_col())
+    def test_session_upper_bounds_and_non_patient_blocked(self):
+        with use_pg_test_db() as db:
+            patient = db.seed_user(email="p@clinic.org", role="patient")
+            bad_payload = client.post(
+                "/api/v1/sessions",
+                json={
+                    "exercise_id": "shoulder-abduction-scapular",
+                    "exercise_name": "Shoulder Abduction (Scapular Plane)",
+                    "sets_completed": 1,
+                    "reps_completed": 999999,
+                    "peak_angle_degrees": 999.0,
+                },
+                headers=make_auth_headers(patient),
+            )
+            assert bad_payload.status_code == 422
 
-        headers = _auth_header(patient_a)
-        assert client.patch(f"/api/v1/notifications/{notif_b_id}/read", headers=headers).status_code == 403
-        assert client.post(
-            "/api/v1/sessions",
-            json={
-                "exercise_id": "shoulder-abduction-scapular",
-                "exercise_slug": "shoulder-abduction-scapular",
-                "exercise_name": "Shoulder Abduction (Scapular Plane)",
-                "assignment_id": str(asgn_b_id),
-                "sets_completed": 1,
-                "reps_completed": 10,
-                "duration_seconds": 60,
-            },
-            headers=headers,
-        ).status_code == 403
-
-    @patch("backend.app.database.connection.db_manager.get_collection")
-    def test_session_upper_bounds_and_non_patient_blocked(self, mock_get_col):
-        patient = _make_user("patient")
-        mock_get_col.return_value = _make_col(find_one_val=patient)
-        bad_payload = client.post(
-            "/api/v1/sessions",
-            json={
-                "exercise_id": "shoulder-abduction-scapular",
-                "exercise_name": "Shoulder Abduction (Scapular Plane)",
-                "sets_completed": 1,
-                "reps_completed": 999999,
-                "peak_angle_degrees": 999.0,
-            },
-            headers=_auth_header(patient),
-        )
-        assert bad_payload.status_code == 422
-
-        admin = _make_user("admin")
-        mock_get_col.return_value = _make_col(find_one_val=admin)
-        admin_sess = client.post(
-            "/api/v1/sessions",
-            json={
-                "exercise_id": "shoulder-abduction-scapular",
-                "exercise_name": "Shoulder Abduction (Scapular Plane)",
-                "sets_completed": 1,
-                "reps_completed": 10,
-            },
-            headers=_auth_header(admin),
-        )
-        assert admin_sess.status_code == 403
+            admin = db.seed_user(email="admin@clinic.org", role="admin")
+            admin_sess = client.post(
+                "/api/v1/sessions",
+                json={
+                    "exercise_id": "shoulder-abduction-scapular",
+                    "exercise_name": "Shoulder Abduction (Scapular Plane)",
+                    "sets_completed": 1,
+                    "reps_completed": 10,
+                },
+                headers=make_auth_headers(admin),
+            )
+            assert admin_sess.status_code == 403
 
 
 class TestInvalidIdsResponseHygieneAndMiddleware:
-    """12, 13 + Rate limiter & Production Config Hardening."""
+    def test_invalid_resource_ids_return_400_safely(self):
+        with use_pg_test_db() as db:
+            admin = db.seed_user(email="admin@clinic.org", role="admin")
+            physio = db.seed_user(email="pt@clinic.org", role="physiotherapist")
+            patient = db.seed_user(email="pat@clinic.org", role="patient")
 
-    @patch("backend.app.database.connection.db_manager.get_collection")
-    def test_invalid_mongodb_resource_ids_return_400_safely(self, mock_get_col):
-        admin = _make_user("admin")
-        mock_get_col.return_value = _make_col(find_one_val=admin)
-        res_adm = client.patch("/api/v1/admin/users/bad-id", json={"full_name": "Test"}, headers=_auth_header(admin))
-        assert res_adm.status_code == 400
+            assert (
+                client.patch(
+                    "/api/v1/admin/users/bad-id",
+                    json={"full_name": "Test"},
+                    headers=make_auth_headers(admin),
+                ).status_code
+                == 400
+            )
+            assert (
+                client.get(
+                    "/api/v1/therapist/patients/not-a-uuid/progress",
+                    headers=make_auth_headers(physio),
+                ).status_code
+                == 400
+            )
+            assert (
+                client.patch(
+                    "/api/v1/notifications/invalid-id/read",
+                    headers=make_auth_headers(patient),
+                ).status_code
+                == 400
+            )
 
-        physio = _make_user("physiotherapist")
-        mock_get_col.return_value = _make_col(find_one_val=physio)
-        res_phy = client.get("/api/v1/therapist/patients/not-an-oid/progress", headers=_auth_header(physio))
-        assert res_phy.status_code == 400
-
-        patient = _make_user("patient")
-        mock_get_col.return_value = _make_col(find_one_val=patient)
-        res_not = client.patch("/api/v1/notifications/invalid-id/read", headers=_auth_header(patient))
-        assert res_not.status_code == 400
-
-    @patch("backend.app.database.connection.db_manager.get_collection")
-    def test_sensitive_fields_never_returned_and_no_store_headers_set(self, mock_get_col):
-        admin = _make_user("admin")
-        sample_patient = _make_user("patient")
-        mock_get_col.return_value = _make_col(find_one_val=admin, find_list=[sample_patient], count_val=1)
-
-        res = client.get("/api/v1/admin/users", headers=_auth_header(admin))
+    def test_sensitive_fields_never_returned_and_no_store_headers_set(self):
+        with use_pg_test_db() as db:
+            admin = db.seed_user(email="admin@clinic.org", role="admin")
+            db.seed_user(email="pat@clinic.org", role="patient")
+            res = client.get("/api/v1/admin/users", headers=make_auth_headers(admin))
         assert res.status_code == 200
         assert "hashed_password" not in res.text
         assert "$2b$" not in res.text
@@ -350,8 +284,7 @@ class TestInvalidIdsResponseHygieneAndMiddleware:
         tc = TestClient(test_app)
         assert tc.post("/api/v1/auth/login", headers={"User-Agent": "testclient", "X-Forwarded-For": "1.1.1.1"}).status_code == 200
         assert tc.post("/api/v1/auth/login", headers={"User-Agent": "testclient", "X-Forwarded-For": "2.2.2.2"}).status_code == 200
-        throttled = tc.post("/api/v1/auth/login", headers={"User-Agent": "testclient", "X-Forwarded-For": "3.3.3.3"})
-        assert throttled.status_code == 429
+        assert tc.post("/api/v1/auth/login", headers={"User-Agent": "testclient", "X-Forwarded-For": "3.3.3.3"}).status_code == 429
 
     def test_production_settings_rejects_weak_jwt_secret_and_wildcard_cors(self, tmp_path, monkeypatch):
         monkeypatch.delenv("MONGODB_URI", raising=False)

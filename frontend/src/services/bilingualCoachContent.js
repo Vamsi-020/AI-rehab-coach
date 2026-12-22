@@ -134,6 +134,129 @@ export const BILINGUAL_EXERCISE_CUES = {
       lowConfidence: 'మీ భుజం, మోచేయి మరియు మణికట్టు కెమెరాలో స్పష్టంగా కనిపించేలా చూసుకోండి.',
     },
   },
+  'glute-bridge-pelvic-tilt': {
+    en: {
+      enabled: 'Voice guidance on. Lie on your back with knees bent and feet planted.',
+      prepare: 'Lie on your back with knees bent and feet flat, hip-width apart.',
+      moving: 'Drive through your heels to lift hips into a straight bridge.',
+      target: 'Bridge alignment reached. Squeeze glutes briefly, then lower.',
+      returning: 'Lower hips smoothly back toward the floor.',
+      posture: ['Lift both hips evenly without tilting your pelvis.', 'Keep your core gently engaged.'],
+      shoulderTilt: 'Lift both hips evenly without tilting your pelvis.',
+      speedWarning: 'Lower your hips slowly under control.',
+      repCompleted: 'Good repetition.',
+      setCompleted: 'Set completed. Take a short rest.',
+      routineCompleted: 'All prescribed sets completed. Great effort today!',
+      lowConfidence: 'Keep your side profile (shoulder, hip, knee) clearly visible.',
+    },
+    te: {
+      enabled: 'వాయిస్ గైడెన్స్ ఆన్ అయింది. వెల్లకిలా పడుకొని మోకాళ్లను వంచి పాదాలను నేలపై ఉంచండి.',
+      prepare: 'వెల్లకిలా పడుకొని మోకాళ్లను వంచి, రెండు పాదాలను సమానంగా నేలపై ఉంచండి.',
+      moving: 'మడమలపై ఒత్తిడి వేస్తూ తుంటిని నెమ్మదిగా పైకి ఎత్తండి.',
+      target: 'భుజాలు, తుంటి మరియు మోకాళ్లు ఒకే సరళ రేఖలోకి వచ్చాక ఒక్క క్షణం ఆపండి.',
+      returning: 'తుంటిని మెల్లగా, నియంత్రణతో కిందకు నేలపై దించండి.',
+      posture: [
+        'రెండు తుంటి భాగాలను ఒకేలా సమానంగా పైకి ఎత్తండి.',
+        'నడుమును మెల్లగా నియంత్రణలో ఉంచండి.',
+      ],
+      shoulderTilt: 'కటి వంగకుండా రెండు తుంటి భాగాలను సమానంగా ఎత్తండి.',
+      speedWarning: 'తుంటిని మెల్లగా, నియంత్రణతో కిందకు దించండి.',
+      repCompleted: 'చాలా బాగా చేశారు.',
+      setCompleted: 'సెట్ పూర్తయింది. కొద్దిసేపు విశ్రాంతి తీసుకోండి.',
+      routineCompleted: 'అన్ని సెట్లు పూర్తయ్యాయి. చాలా బాగుంది!',
+      lowConfidence: 'మీ భుజం, తుంటి మరియు మోకాలు పక్క నుండి కెమెరాలో స్పష్టంగా కనిపించేలా ఉంచండి.',
+    },
+  },
+  'seated-knee-extension': {
+    en: {
+      enabled: 'Voice guidance on. Sit upright with your back supported.',
+      prepare: 'Sit upright in your chair with knees bent comfortably.',
+      moving: 'Slowly straighten your knee forward.',
+      target: 'Hold briefly with leg straight.',
+      returning: 'Lower your foot slowly back down.',
+      posture: ['Sit upright with your back supported against the chair.'],
+      shoulderTilt: 'Sit upright with your back supported against the chair.',
+      speedWarning: 'Lower your leg slowly with control.',
+      repCompleted: 'Good repetition.',
+      setCompleted: 'Set completed. Take a short rest.',
+      routineCompleted: 'All prescribed sets completed. Great effort today!',
+      lowConfidence: 'Keep your hip, knee, and ankle clearly visible from the side.',
+    },
+    te: {
+      enabled: 'వాయిస్ గైడెన్స్ ఆన్ అయింది. కుర్చీలో నిటారుగా కూర్చోండి.',
+      prepare: 'కుర్చీలో నడుము నిటారుగా ఆనించి సౌకర్యవంతంగా కూర్చోండి.',
+      moving: 'మీ మోకాలిని నెమ్మదిగా ముందుకు చాపండి.',
+      target: 'కాలు నిటారుగా అయిన తర్వాత ఒక్క క్షణం ఆపండి.',
+      returning: 'పాదాన్ని మెల్లగా కిందకు దించండి.',
+      posture: ['మీ వీపును కుర్చీకి ఆనించి నిటారుగా కూర్చోండి.'],
+      shoulderTilt: 'మీ వీపును కుర్చీకి ఆనించి నిటారుగా కూర్చోండి.',
+      speedWarning: 'కాలిని మెల్లగా, నియంత్రణతో కిందకు దించండి.',
+      repCompleted: 'చాలా బాగా చేశారు.',
+      setCompleted: 'సెట్ పూర్తయింది. కొద్దిసేపు విశ్రాంతి తీసుకోండి.',
+      routineCompleted: 'అన్ని సెట్లు పూర్తయ్యాయి. చాలా బాగుంది!',
+      lowConfidence: 'మీ తుంటి, మోకాలు మరియు చీలమండ పక్క నుండి స్పష్టంగా కనిపించేలా ఉంచండి.',
+    },
+  },
+  'supine-straight-leg-raise': {
+    en: {
+      enabled: 'Voice guidance on. Lie flat on your back with leg straight.',
+      prepare: 'Lie on your back with your working leg straight.',
+      moving: 'Lift your straight leg slowly upward.',
+      target: 'Hold briefly at the comfortable height.',
+      returning: 'Lower your leg smoothly back down.',
+      posture: ['Keep your knee straight during the lift.'],
+      shoulderTilt: 'Keep your knee straight during the lift.',
+      speedWarning: 'Lower your leg slowly under control.',
+      repCompleted: 'Good repetition.',
+      setCompleted: 'Set completed. Take a short rest.',
+      routineCompleted: 'All prescribed sets completed. Great effort today!',
+      lowConfidence: 'Keep your shoulder, hip, and knee clearly visible.',
+    },
+    te: {
+      enabled: 'వాయిస్ గైడెన్స్ ఆన్ అయింది. వెల్లకిలా పడుకొని కాలిని నిటారుగా ఉంచండి.',
+      prepare: 'వెల్లకిలా పడుకొని వ్యాయామం చేసే కాలిని నిటారుగా ఉంచండి.',
+      moving: 'నిటారుగా ఉన్న కాలిని మెల్లగా పైకి ఎత్తండి.',
+      target: 'సౌకర్యవంతమైన ఎత్తులో ఒక్క క్షణం ఆపండి.',
+      returning: 'కాలిని మెల్లగా కిందకు దించండి.',
+      posture: ['కాలిని ఎత్తేటప్పుడు మోకాలిని నిటారుగా ఉంచండి.'],
+      shoulderTilt: 'కాలిని ఎత్తేటప్పుడు మోకాలిని నిటారుగా ఉంచండి.',
+      speedWarning: 'కాలిని మెల్లగా, నియంత్రణతో కిందకు దించండి.',
+      repCompleted: 'చాలా బాగా చేశారు.',
+      setCompleted: 'సెట్ పూర్తయింది. కొద్దిసేపు విశ్రాంతి తీసుకోండి.',
+      routineCompleted: 'అన్ని సెట్లు పూర్తయ్యాయి. చాలా బాగుంది!',
+      lowConfidence: 'మీ భుజం, తుంటి మరియు మోకాలు కెమెరాలో స్పష్టంగా కనిపించేలా చూసుకోండి.',
+    },
+  },
+  'wall-slide-squat': {
+    en: {
+      enabled: 'Voice guidance on. Stand with your back resting against the wall.',
+      prepare: 'Stand upright with your back against the wall and feet shoulder-width apart.',
+      moving: 'Slide down the wall slowly by bending your knees.',
+      target: 'Hold briefly in a comfortable squat position.',
+      returning: 'Push through your heels to slide smoothly back up.',
+      posture: ['Keep your chest upright and knees aligned over your toes.'],
+      shoulderTilt: 'Keep your chest upright and knees aligned over your toes.',
+      speedWarning: 'Control the downward slide smoothly.',
+      repCompleted: 'Good repetition.',
+      setCompleted: 'Set completed. Take a short rest.',
+      routineCompleted: 'All prescribed sets completed. Great effort today!',
+      lowConfidence: 'Keep your full body clearly visible in the camera frame.',
+    },
+    te: {
+      enabled: 'వాయిస్ గైడెన్స్ ఆన్ అయింది. గోడకు వీపు ఆనించి నిటారుగా నిలబడండి.',
+      prepare: 'గోడకు వీపు ఆనించి, పాదాలను భుజాల వెడల్పులో ఉంచి నిటారుగా నిలబడండి.',
+      moving: 'మోకాళ్లను వంచుతూ గోడ వెంట మెల్లగా కిందకు జారండి.',
+      target: 'సౌకర్యవంతమైన స్థితిలో ఒక్క క్షణం ఆపండి.',
+      returning: 'మడమలపై ఒత్తిడి వేస్తూ మెల్లగా పైకి లేవండి.',
+      posture: ['ఛాతీని నిటారుగా ఉంచి మోకాళ్లు పాదాల దిశలో ఉండేలా చూసుకోండి.'],
+      shoulderTilt: 'ఛాతీని నిటారుగా ఉంచి మోకాళ్లు పాదాల దిశలో ఉండేలా చూసుకోండి.',
+      speedWarning: 'కిందకు జారేటప్పుడు నెమ్మదిగా, నియంత్రణతో చేయండి.',
+      repCompleted: 'చాలా బాగా చేశారు.',
+      setCompleted: 'సెట్ పూర్తయింది. కొద్దిసేపు విశ్రాంతి తీసుకోండి.',
+      routineCompleted: 'అన్ని సెట్లు పూర్తయ్యాయి. చాలా బాగుంది!',
+      lowConfidence: 'మీ పూర్తి శరీరం కెమెరాలో స్పష్టంగా కనిపించేలా చూసుకోండి.',
+    },
+  },
 };
 
 /**
@@ -143,10 +266,10 @@ export function resolvePostureCueText(postureAlert, exerciseSlug, lang = 'en') {
   const cues = BILINGUAL_EXERCISE_CUES[exerciseSlug]?.[lang] || BILINGUAL_EXERCISE_CUES[exerciseSlug]?.en;
   if (!cues) return null;
   const raw = String(postureAlert || '').toLowerCase();
-  if (raw.includes('level') || raw.includes('shrug') || raw.includes('tilt') || raw.includes('leaning')) {
+  if (raw.includes('level') || raw.includes('shrug') || raw.includes('tilt') || raw.includes('leaning') || raw.includes('pelvis') || raw.includes('hips')) {
     return cues.shoulderTilt || cues.posture?.[0] || null;
   }
-  if (raw.includes('elbow') || raw.includes('tucked') || raw.includes('upper arm')) {
+  if (raw.includes('elbow') || raw.includes('tucked') || raw.includes('upper arm') || raw.includes('chair') || raw.includes('knee') || raw.includes('back')) {
     return cues.posture?.[0] || null;
   }
   return cues.posture?.[0] || null;

@@ -1,4 +1,4 @@
-"""Administrative CLI utility to reset the password of the existing Admin account.
+"""Administrative CLI utility to reset the password of the existing Admin account (PostgreSQL).
 
 Allows an operator with direct server/environment access to reset the password
 for the designated Admin account (vamsibobbili33@gmail.com) using the canonical
@@ -11,13 +11,15 @@ Passwords are read securely via getpass.getpass() and are never logged or printe
 """
 
 import asyncio
-from datetime import datetime
+from datetime import datetime, timezone
 import getpass
 import sys
 
+from sqlalchemy import select
+
 from backend.app.core.security import hash_password, verify_password
-from backend.app.database.collections import Collections
-from backend.app.database.connection import db_manager
+from backend.app.database.pg_connection import pg_manager, sanitize_postgres_error
+from backend.app.models.sql_models import UserORM
 from backend.app.models.user import UserRole
 
 TARGET_EMAIL = "vamsibobbili33@gmail.com"
@@ -44,72 +46,64 @@ def _prompt_new_password() -> str:
 
 
 async def _reset_admin_password(new_password: str) -> bool:
-    """Connect to MongoDB, update only hashed_password and updated_at, and verify."""
-    await db_manager.connect()
+    """Connect to PostgreSQL, update password fields securely, and verify."""
     try:
-        if not db_manager.is_connected:
+        connected = await pg_manager.connect()
+    except Exception as exc:
+        print(f"ERROR: Database connection failed: {sanitize_postgres_error(exc)}")
+        return False
+
+    try:
+        if not connected or not pg_manager.is_connected:
             print("ERROR: Database is unreachable. Cannot reset password.")
             return False
 
-        users_col = db_manager.get_collection(Collections.USERS)
-        if users_col is None:
-            print("ERROR: Users collection is unavailable.")
-            return False
+        async with pg_manager.session() as db:
+            matches = (
+                await db.execute(
+                    select(UserORM)
+                    .where(UserORM.email == TARGET_EMAIL, UserORM.role == TARGET_ROLE)
+                    .limit(5)
+                )
+            ).scalars().all()
 
-        query = {"email": TARGET_EMAIL, "role": TARGET_ROLE}
-        matches = await users_col.find(
-            query,
-            {"_id": 1, "email": 1, "role": 1, "is_active": 1, "status": 1},
-        ).to_list(length=5)
+            if len(matches) == 0:
+                print(f"ERROR: No matching admin account found for email={TARGET_EMAIL}, role={TARGET_ROLE}. Aborting.")
+                return False
+            if len(matches) > 1:
+                print(
+                    f"ERROR: Multiple ({len(matches)}) matching admin accounts found for "
+                    f"email={TARGET_EMAIL}, role={TARGET_ROLE}. Aborting without changes."
+                )
+                return False
 
-        if len(matches) == 0:
-            print(f"ERROR: No matching admin account found for email={TARGET_EMAIL}, role={TARGET_ROLE}. Aborting.")
-            return False
-        if len(matches) > 1:
+            target = matches[0]
+            new_hash = hash_password(new_password)
+            now = datetime.now(timezone.utc)
+            target.hashed_password = new_hash
+            target.password_changed_at = now
+            target.updated_at = now
+            await db.flush()
+            await db.refresh(target)
+
+            if not verify_password(new_password, target.hashed_password or ""):
+                print("ERROR: Password verification check failed after update.")
+                return False
+
             print(
-                f"ERROR: Multiple ({len(matches)}) matching admin accounts found for "
-                f"email={TARGET_EMAIL}, role={TARGET_ROLE}. Aborting without changes."
+                "Password reset and verified successfully for admin account: "
+                f"id={target.id}, "
+                f"email={target.email}, "
+                f"role={target.role}, "
+                f"is_active={target.is_active}, "
+                f"status={target.status}"
             )
-            return False
-
-        target_doc = matches[0]
-        target_id = target_doc["_id"]
-
-        new_hash = hash_password(new_password)
-        now = datetime.utcnow()
-
-        update_result = await users_col.update_one(
-            {"_id": target_id, "email": TARGET_EMAIL, "role": TARGET_ROLE},
-            {"$set": {"hashed_password": new_hash, "updated_at": now}},
-        )
-
-        if update_result.matched_count != 1 or update_result.modified_count != 1:
-            print("ERROR: Password update did not modify the target record as expected.")
-            return False
-
-        updated_doc = await users_col.find_one(
-            {"_id": target_id},
-            {"_id": 1, "email": 1, "role": 1, "is_active": 1, "status": 1, "hashed_password": 1},
-        )
-        if updated_doc is None:
-            print("ERROR: Target account could not be re-read after update.")
-            return False
-
-        if not verify_password(new_password, updated_doc.get("hashed_password", "")):
-            print("ERROR: Password verification check failed after update.")
-            return False
-
-        print(
-            "Password reset and verified successfully for admin account: "
-            f"id={updated_doc['_id']}, "
-            f"email={updated_doc.get('email')}, "
-            f"role={updated_doc.get('role')}, "
-            f"is_active={updated_doc.get('is_active')}, "
-            f"status={updated_doc.get('status')}"
-        )
-        return True
+            return True
+    except Exception as exc:
+        print(f"ERROR: Password reset failed safely: {sanitize_postgres_error(exc)}")
+        return False
     finally:
-        await db_manager.disconnect()
+        await pg_manager.disconnect()
 
 
 def main() -> int:

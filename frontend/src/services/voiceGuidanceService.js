@@ -157,10 +157,15 @@ export function selectVoiceForLanguage(voices, targetLang = 'en') {
   const normalizedLang = targetLang === 'te' ? 'te' : 'en';
   if (normalizedLang === 'te') {
     const voice = selectTeluguVoice(voices);
+    const rawLang = String(voice?.lang || '').trim();
+    const canonicalLang =
+      rawLang && rawLang.toLowerCase().startsWith('te')
+        ? rawLang.replace('_', '-')
+        : 'te-IN';
     return {
       voice,
       available: Boolean(voice),
-      langTag: voice?.lang || 'te-IN',
+      langTag: canonicalLang === 'te' ? 'te-IN' : canonicalLang,
       requestedLang: 'te',
     };
   }
@@ -214,22 +219,46 @@ export function getVoiceAvailability(runtime = null) {
 
 /**
  * Extract structured voice cues for an active exercise slug in English or Telugu.
- * Preserves Phase 12 default English cue strings when lang is 'en'.
+ * Honors explicit backend catalog/prescription activation status when provided.
  *
  * @param {string|null|undefined} exerciseSlug
  * @param {'en'|'te'} [lang='en']
+ * @param {{ catalogDoc?: object|null, exerciseIsActive?: boolean|null }} [options={}]
  * @returns {object|null}
  */
-export function getVoiceCuesForExercise(exerciseSlug, lang = 'en') {
-  if (!exerciseSlug || !isExerciseActive(exerciseSlug)) return null;
+export function getVoiceCuesForExercise(exerciseSlug, lang = 'en', options = {}) {
+  const resolvedCatalog =
+    typeof options?.exerciseIsActive === 'boolean'
+      ? { is_active: options.exerciseIsActive }
+      : options?.catalogDoc || null;
+  if (!exerciseSlug || !isExerciseActive(exerciseSlug, resolvedCatalog)) return null;
+
   const resolvedLang = lang === 'te' ? 'te' : 'en';
   const bilingual = BILINGUAL_EXERCISE_CUES[exerciseSlug];
   if (bilingual && bilingual[resolvedLang]) {
     return bilingual[resolvedLang];
   }
   const def = getExerciseDefinition(exerciseSlug);
-  if (!def || !def.voiceCues) return null;
-  return def.voiceCues;
+  if (!def) return null;
+  if (def.voiceCues) return def.voiceCues;
+  if (def.feedbackRules) {
+    return {
+      enabled: BILINGUAL_GENERAL_CUES.en.voiceEnabled,
+      prepare: def.feedbackRules.start || BILINGUAL_GENERAL_CUES.en.defaultStartTip,
+      moving: def.feedbackRules.moving || null,
+      target: def.feedbackRules.target || null,
+      returning: def.feedbackRules.returning || null,
+      posture: def.postureRules?.asymmetryWarning
+        ? [def.postureRules.asymmetryWarning]
+        : def.postureRules?.shoulderTiltWarning
+        ? [def.postureRules.shoulderTiltWarning]
+        : [],
+      repCompleted: 'Good repetition.',
+      setCompleted: 'Set completed. Take a short rest.',
+      lowConfidence: def.feedbackRules.lowConfidence || BILINGUAL_GENERAL_CUES.en.lowConfidence,
+    };
+  }
+  return null;
 }
 
 /**
@@ -247,14 +276,22 @@ export class VoiceGuidanceEngine {
       options.runtime ||
       (typeof window !== 'undefined' ? window : typeof globalThis !== 'undefined' ? globalThis : null);
     this.exerciseSlug = exerciseSlug || null;
+    this.catalogDoc =
+      typeof options.exerciseIsActive === 'boolean'
+        ? { is_active: options.exerciseIsActive }
+        : options.catalogDoc || null;
 
     const initialMode =
       options.languageMode === 'te' || options.languageMode === 'auto' ? options.languageMode : 'en';
     this.languageMode = initialMode;
     this.resolvedLanguage = initialMode === 'te' ? 'te' : 'en';
 
-    this.cues = getVoiceCuesForExercise(this.exerciseSlug, this.resolvedLanguage);
-    this.englishCues = getVoiceCuesForExercise(this.exerciseSlug, 'en');
+    this.cues = getVoiceCuesForExercise(this.exerciseSlug, this.resolvedLanguage, {
+      catalogDoc: this.catalogDoc,
+    });
+    this.englishCues = getVoiceCuesForExercise(this.exerciseSlug, 'en', {
+      catalogDoc: this.catalogDoc,
+    });
     this.enabled = false;
     this.supported = isSpeechSynthesisSupported(this.runtime);
 
@@ -288,6 +325,8 @@ export class VoiceGuidanceEngine {
     this.hasAnnouncedSetKeys = new Set();
     this.hasWarnedTeluguUnavailable = false;
     this._safetyTimer = null;
+    this._voiceRetryTimers = [];
+    this._lastAvailSignature = '';
 
     // Optional listeners for UI diagnostics / testing
     this.onSpeechStart = typeof options.onSpeechStart === 'function' ? options.onSpeechStart : null;
@@ -297,10 +336,11 @@ export class VoiceGuidanceEngine {
       typeof options.onAvailabilityChange === 'function' ? options.onAvailabilityChange : null;
 
     this._handleVoicesChanged = () => {
-      this._refreshVoice();
+      this._refreshVoice(true);
     };
     this._attachVoiceListener();
-    this._refreshVoice();
+    this._refreshVoice(true);
+    this._scheduleAsyncVoiceCheck();
   }
 
   _getSynth() {
@@ -310,8 +350,29 @@ export class VoiceGuidanceEngine {
 
   _attachVoiceListener() {
     const synth = this._getSynth();
-    if (synth && typeof synth.addEventListener === 'function') {
+    if (!synth) return;
+    if (typeof synth.addEventListener === 'function') {
       synth.addEventListener('voiceschanged', this._handleVoicesChanged);
+    } else if ('onvoiceschanged' in synth) {
+      this._prevOnVoicesChanged = synth.onvoiceschanged;
+      synth.onvoiceschanged = () => {
+        this._prevOnVoicesChanged?.();
+        this._handleVoicesChanged();
+      };
+    }
+  }
+
+  _scheduleAsyncVoiceCheck() {
+    const synth = this._getSynth();
+    if (!synth || typeof synth.getVoices !== 'function' || typeof setTimeout !== 'function') return;
+    const initial = synth.getVoices() || [];
+    if (initial.length > 0 && this.teluguVoice && this.englishVoice) return;
+    for (const delay of [300, 1200]) {
+      const tid = setTimeout(() => {
+        this._refreshVoice(false);
+      }, delay);
+      tid.unref?.();
+      this._voiceRetryTimers.push(tid);
     }
   }
 
@@ -319,7 +380,7 @@ export class VoiceGuidanceEngine {
     return getVoiceAvailability(this.runtime);
   }
 
-  _refreshVoice() {
+  _refreshVoice(forceNotify = false) {
     const synth = this._getSynth();
     if (!synth || typeof synth.getVoices !== 'function') return;
     try {
@@ -327,13 +388,22 @@ export class VoiceGuidanceEngine {
       this.englishVoice = selectEnglishVoice(voices);
       this.teluguVoice = selectTeluguVoice(voices);
 
+      if (this.teluguVoice) {
+        this.hasWarnedTeluguUnavailable = false;
+      }
+
       if (this.resolvedLanguage === 'te') {
         this.cachedVoice = this.teluguVoice || null;
       } else {
         this.cachedVoice = this.englishVoice || null;
       }
 
-      this.onAvailabilityChange?.(this.getAvailability());
+      const avail = this.getAvailability();
+      const sig = `${avail.voicesCount}:${avail.enAvailable}:${avail.teAvailable}`;
+      if (forceNotify || sig !== this._lastAvailSignature) {
+        this._lastAvailSignature = sig;
+        this.onAvailabilityChange?.(avail);
+      }
     } catch {
       // Ignore voice enumeration errors in restricted environments
     }
@@ -371,7 +441,9 @@ export class VoiceGuidanceEngine {
     } else if (validMode === 'en') {
       this.resolvedLanguage = 'en';
     }
-    this.cues = getVoiceCuesForExercise(this.exerciseSlug, this.resolvedLanguage);
+    this.cues = getVoiceCuesForExercise(this.exerciseSlug, this.resolvedLanguage, {
+      catalogDoc: this.catalogDoc,
+    });
     this._refreshVoice();
     return this.resolvedLanguage;
   }
@@ -383,7 +455,9 @@ export class VoiceGuidanceEngine {
     const target = lang === 'te' ? 'te' : 'en';
     if (this.languageMode === 'auto') {
       this.resolvedLanguage = target;
-      this.cues = getVoiceCuesForExercise(this.exerciseSlug, this.resolvedLanguage);
+      this.cues = getVoiceCuesForExercise(this.exerciseSlug, this.resolvedLanguage, {
+        catalogDoc: this.catalogDoc,
+      });
       this._refreshVoice();
     }
     return this.resolvedLanguage;
@@ -480,9 +554,15 @@ export class VoiceGuidanceEngine {
   dispose() {
     this.enabled = false;
     this.stop();
+    for (const tid of this._voiceRetryTimers) {
+      clearTimeout(tid);
+    }
+    this._voiceRetryTimers = [];
     const synth = this._getSynth();
     if (synth && typeof synth.removeEventListener === 'function') {
       synth.removeEventListener('voiceschanged', this._handleVoicesChanged);
+    } else if (synth && 'onvoiceschanged' in synth && this._prevOnVoicesChanged !== undefined) {
+      synth.onvoiceschanged = this._prevOnVoicesChanged;
     }
   }
 
@@ -502,10 +582,15 @@ export class VoiceGuidanceEngine {
 
     // Strict protection: Never feed Telugu text to a non-Telugu voice.
     if (this.teluguVoice) {
+      const rawLang = String(this.teluguVoice.lang || '').trim();
+      const canonicalTeLang =
+        rawLang && rawLang.toLowerCase().startsWith('te')
+          ? rawLang.replace('_', '-')
+          : 'te-IN';
       return {
         displayText: cleanText,
         spokenText: cleanText,
-        utteranceLang: this.teluguVoice.lang || 'te-IN',
+        utteranceLang: canonicalTeLang === 'te' ? 'te-IN' : canonicalTeLang,
         voice: this.teluguVoice,
         fallbackUsed: false,
         lang: 'te',
@@ -562,6 +647,11 @@ export class VoiceGuidanceEngine {
   speakCue(text, priority, meta = {}) {
     const cleanText = typeof text === 'string' ? text.trim() : '';
     if (!cleanText) return false;
+
+    // Pick up voices that finished loading asynchronously after mount before building payload
+    if (!this.teluguVoice || !this.englishVoice) {
+      this._refreshVoice(false);
+    }
 
     const payload = this._resolveUtterancePayload(cleanText, meta);
 

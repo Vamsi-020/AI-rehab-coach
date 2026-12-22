@@ -95,6 +95,8 @@ const ActiveExerciseSession = ({ config, onNavigate, isAuthenticated }) => {
     exerciseId,
     exerciseSlug,
     exerciseName,
+    exerciseIsActive,
+    catalogDoc,
     assignmentId,
     targetReps,
     targetSets,
@@ -191,6 +193,8 @@ const ActiveExerciseSession = ({ config, onNavigate, isAuthenticated }) => {
 
   useEffect(() => {
     const voiceEngine = createVoiceGuidanceEngine(exerciseSlug, {
+      exerciseIsActive,
+      catalogDoc,
       languageMode: coachLangModeRef.current,
       onSpeechStart: () => {
         setIsSpeaking(true);
@@ -215,7 +219,7 @@ const ActiveExerciseSession = ({ config, onNavigate, isAuthenticated }) => {
         voiceEngineRef.current = null;
       }
     };
-  }, [exerciseSlug]);
+  }, [exerciseSlug, exerciseIsActive, catalogDoc]);
 
   const emitCoachReply = useCallback(
     (teOrEnText, englishFallbackText, lang, { isSafety = false } = {}) => {
@@ -238,6 +242,7 @@ const ActiveExerciseSession = ({ config, onNavigate, isAuthenticated }) => {
         engine.speakCommandResponse(teOrEnText, {
           lang,
           englishFallback: englishFallbackText,
+          rememberAsInstruction: false,
         });
       }
     },
@@ -428,9 +433,24 @@ const ActiveExerciseSession = ({ config, onNavigate, isAuthenticated }) => {
 
   const handleChangeLanguageMode = useCallback((mode) => {
     setCoachLanguageMode(mode);
-    voiceEngineRef.current?.setLanguageMode(mode);
+    const engine = voiceEngineRef.current;
+    const resolved = engine?.setLanguageMode(mode) || (mode === 'te' ? 'te' : 'en');
     listenerRef.current?.setLanguageMode(mode);
-  }, []);
+    if (engine) {
+      setVoiceAvailability(engine.getAvailability());
+    }
+    if (engine?.enabled && (mode === 'te' || mode === 'en')) {
+      const msg =
+        mode === 'te'
+          ? BILINGUAL_GENERAL_CUES.te.switchedToTelugu
+          : BILINGUAL_GENERAL_CUES.en.switchedToEnglish;
+      const enFallback =
+        mode === 'te'
+          ? BILINGUAL_GENERAL_CUES.en.switchedToTelugu
+          : BILINGUAL_GENERAL_CUES.en.switchedToEnglish;
+      emitCoachReply(msg, enFallback, resolved);
+    }
+  }, [emitCoachReply]);
 
   const handleToggleMic = useCallback(() => {
     const listener = listenerRef.current;
@@ -1046,7 +1066,7 @@ const ActiveExerciseSession = ({ config, onNavigate, isAuthenticated }) => {
                   fontSize: '0.78rem',
                 }}
               >
-                Telugu speech voice is unavailable on this browser/device — Telugu instructions appear visually below, with clear English spoken fallback when Voice Guidance is ON.
+                Telugu spoken voice (`te-IN`) is not installed on this browser/PC — Telugu instructions appear visually below with English spoken fallback when Voice Guidance is ON. For spoken Telugu audio on Windows, use Microsoft Edge (Online Natural Telugu voice) or install Windows Settings → Time & language → Speech → Telugu (India).
               </div>
             )}
 

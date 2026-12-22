@@ -143,19 +143,29 @@ async def test_db_manager_health_fallback():
     assert "ai_rehab_coach" in health["database"]
 
 
-def test_health_endpoints_with_db(client):
-    """Test GET /api/v1/health and GET /api/v1/health/db."""
-    res = client.get("/api/v1/health")
-    assert res.status_code == 200
-    data = res.json()
-    assert "database" in data
-    assert "status" in data["database"]
+def test_health_endpoints_with_db(client, monkeypatch):
+    """Test GET /api/v1/health, /api/v1/health/db, and /api/v1/health/db/postgres."""
+    from backend.app.core import config
+    from backend.tests.pg_test_utils import use_pg_test_db
 
-    res_db = client.get("/api/v1/health/db")
-    assert res_db.status_code == 200
-    db_data = res_db.json()
-    assert "status" in db_data
-    assert db_data["database"] == "ai_rehab_coach"
+    with use_pg_test_db():
+        monkeypatch.setattr(config.settings, "DATABASE_URL", "sqlite+aiosqlite:///:memory:")
+
+        res = client.get("/api/v1/health")
+        assert res.status_code == 200
+        data = res.json()
+        assert data["status"] == "ok"
+        assert data["database"]["status"] == "connected"
+
+        res_db = client.get("/api/v1/health/db")
+        assert res_db.status_code == 200
+        db_data = res_db.json()
+        assert db_data["status"] == "connected"
+        assert "database" in db_data
+
+        res_pg = client.get("/api/v1/health/db/postgres")
+        assert res_pg.status_code == 200
+        assert res_pg.json()["status"] == "connected"
 
 
 def test_therapist_and_assignment_and_notification_models():
@@ -267,23 +277,23 @@ async def test_connect_failure_never_logs_mongodb_uri(monkeypatch, caplog):
 
 @pytest.mark.anyio
 async def test_seed_exercises_avoids_duplicate_seeding(monkeypatch):
-    """seed_exercises.seed skips existing exercises without duplicating or deleting."""
-    from unittest.mock import AsyncMock, MagicMock
+    """seed_exercises.seed inserts missing rows once and skips existing slugs idempotently."""
+    from unittest.mock import AsyncMock
+    from sqlalchemy import select
+    from backend.app.core import config
+    from backend.app.models.sql_models import ExerciseORM
     from backend.app.scripts import seed_exercises
+    from backend.tests.pg_test_utils import async_pg_test_db
 
-    mock_col = MagicMock()
-    # Pretend all exercises already exist
-    mock_col.find_one = AsyncMock(return_value={"_id": ObjectId(), "slug": "existing"})
-    mock_col.update_one = AsyncMock()
-    mock_col.delete_many = AsyncMock()
+    async with async_pg_test_db() as env:
+        monkeypatch.setattr(config.settings, "DATABASE_URL", "sqlite+aiosqlite:///:memory:")
+        monkeypatch.setattr(seed_exercises.pg_manager, "connect", AsyncMock(return_value=True))
+        monkeypatch.setattr(seed_exercises.pg_manager, "disconnect", AsyncMock())
 
-    monkeypatch.setattr(seed_exercises.db_manager, "connect", AsyncMock())
-    monkeypatch.setattr(seed_exercises.db_manager, "disconnect", AsyncMock())
-    monkeypatch.setattr(seed_exercises.db_manager, "get_collection", MagicMock(return_value=mock_col))
+        await seed_exercises.seed()
+        await seed_exercises.seed()
 
-    await seed_exercises.seed()
-
-    assert mock_col.find_one.await_count == len(seed_exercises.EXERCISES)
-    mock_col.update_one.assert_not_awaited()
-    mock_col.delete_many.assert_not_awaited()
+        async with env.session_factory() as db:
+            rows = (await db.execute(select(ExerciseORM))).scalars().all()
+            assert len(rows) == len(seed_exercises.EXERCISES)
 

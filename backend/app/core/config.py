@@ -5,8 +5,8 @@ import os
 import re
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, List, Tuple, Union
-from urllib.parse import quote_plus
+from typing import Any, List, Optional, Tuple, Union
+from urllib.parse import quote_plus, urlparse, urlunparse
 
 from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
@@ -60,6 +60,55 @@ def normalize_mongodb_uri(value: str) -> str:
     encoded_user = _percent_encode_component(user)
     encoded_password = _percent_encode_component(password)
     return f"{scheme}://{encoded_user}:{encoded_password}@{host_and_tail}"
+
+
+def normalize_database_url(value: Optional[str]) -> Optional[str]:
+    """Validate and normalize PostgreSQL/Supabase DATABASE_URL for SQLAlchemy + psycopg."""
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+
+    lowered = raw.lower()
+    if lowered.startswith("postgres://"):
+        raw = "postgresql+psycopg://" + raw[len("postgres://") :]
+    elif lowered.startswith("postgresql://"):
+        raw = "postgresql+psycopg://" + raw[len("postgresql://") :]
+    elif not lowered.startswith(("postgresql+psycopg://", "sqlite://", "sqlite+pysqlite://", "sqlite+aiosqlite://")):
+        raise ValueError(
+            "DATABASE_URL must start with 'postgresql://', 'postgres://', or 'postgresql+psycopg://'."
+        )
+
+    if raw.startswith("sqlite"):
+        return raw
+
+    scheme, rest = raw.split("://", 1)
+    if "@" in rest:
+        creds, host_and_tail = rest.rsplit("@", 1)
+        if not host_and_tail:
+            raise ValueError("DATABASE_URL is missing the target database host.")
+        user, sep, password = creds.partition(":")
+        if sep:
+            # Avoid double-encoding already escaped %XX characters
+            if any(ch in password for ch in "/?#[] @"):
+                password = _percent_encode_component(password)
+            if any(ch in user for ch in "/?#[] @"):
+                user = _percent_encode_component(user)
+            rest = f"{user}:{password}@{host_and_tail}"
+        normalized = f"{scheme}://{rest}"
+    else:
+        normalized = raw
+
+    parsed = urlparse(normalized)
+    host = (parsed.hostname or "").lower()
+    query = parsed.query or ""
+    if ("supabase.co" in host or "supabase.com" in host) and "sslmode=" not in query.lower():
+        sep_q = "&" if query else ""
+        query = f"{query}{sep_q}sslmode=require"
+        normalized = urlunparse((parsed.scheme, parsed.netloc, parsed.path, parsed.params, query, parsed.fragment))
+
+    return normalized
 
 
 def _assert_env_file_mongodb_uri_parsed(dotenv_settings: Any) -> None:
@@ -116,12 +165,21 @@ class Settings(BaseSettings):
     JWT_SECRET_KEY: str = "CHANGE_ME_BEFORE_PRODUCTION"  # Override via .env — never commit real secret
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60  # Token lifetime in minutes
 
-    # MongoDB Configuration
+    # MongoDB Configuration (kept intact during Phase C rollback/migration window)
     MONGODB_URI: str = "mongodb://localhost:27017"
     MONGODB_DB_NAME: str = "ai_rehab_coach"
     MONGODB_MAX_POOL_SIZE: int = 50
     MONGODB_MIN_POOL_SIZE: int = 10
     MONGODB_TIMEOUT_MS: int = 3000
+
+    # Supabase / PostgreSQL Configuration (SQLAlchemy 2.x + psycopg + Alembic)
+    DATABASE_URL: Optional[str] = None
+    DATABASE_MIGRATION_URL: Optional[str] = None
+    DATABASE_POOL_SIZE: int = 10
+    DATABASE_MAX_OVERFLOW: int = 20
+    DATABASE_POOL_RECYCLE: int = 1800
+    DATABASE_TIMEOUT_SECONDS: int = 10
+    DATABASE_ECHO: bool = False
 
     @field_validator("BACKEND_CORS_ORIGINS", mode="before")
     @classmethod
@@ -148,6 +206,11 @@ class Settings(BaseSettings):
             raise ValueError("MONGODB_URI must not be empty.")
         return normalize_mongodb_uri(str(v))
 
+    @field_validator("DATABASE_URL", "DATABASE_MIGRATION_URL", mode="before")
+    @classmethod
+    def validate_and_normalize_database_url(cls, v: Any) -> Optional[str]:
+        return normalize_database_url(v)
+
     @model_validator(mode="after")
     def validate_mongodb_environment(self) -> "Settings":
         if not self.MONGODB_DB_NAME or not self.MONGODB_DB_NAME.strip():
@@ -158,10 +221,16 @@ class Settings(BaseSettings):
             if "BACKEND_CORS_ORIGINS" not in self.model_fields_set:
                 # Single-origin deployment serves frontend & /api/* on the same HTTPS domain.
                 self.BACKEND_CORS_ORIGINS = []
-            if "localhost" in self.MONGODB_URI or "127.0.0.1" in self.MONGODB_URI:
+            if self.DATABASE_URL:
+                lowered_db = self.DATABASE_URL.lower()
+                if "localhost" in lowered_db or "127.0.0.1" in lowered_db or lowered_db.startswith("sqlite"):
+                    raise ValueError(
+                        "Production environment requires a managed PostgreSQL/Supabase DATABASE_URL."
+                    )
+            elif "localhost" in self.MONGODB_URI or "127.0.0.1" in self.MONGODB_URI:
                 raise ValueError(
-                    "Production environment cannot fall back to a localhost MongoDB URI. "
-                    "Configure a valid Atlas MONGODB_URI in backend/.env."
+                    "Production environment requires a managed PostgreSQL/Supabase DATABASE_URL "
+                    "(or a non-localhost MONGODB_URI)."
                 )
             if "CHANGE_ME" in self.JWT_SECRET_KEY or len(self.JWT_SECRET_KEY.strip()) < 32:
                 raise ValueError(

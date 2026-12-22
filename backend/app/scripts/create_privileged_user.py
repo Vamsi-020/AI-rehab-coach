@@ -1,4 +1,4 @@
-"""Administrative CLI utility to provision privileged user accounts.
+"""Administrative CLI utility to provision privileged user accounts (PostgreSQL / SQLAlchemy 2.x).
 
 Allows an operator with direct server/environment access to bootstrap an
 admin, therapist, or physiotherapist account without exposing public
@@ -17,17 +17,17 @@ import argparse
 import asyncio
 from getpass import getpass
 
-from backend.app.database.connection import db_manager
+from backend.app.database.pg_connection import pg_manager
 from backend.app.models.user import UserRole
 from backend.app.schemas.auth import AdminUserCreateRequest
 from backend.app.services.auth_service import create_privileged_user
 
 
 async def _run(email: str, full_name: str, role: UserRole, password: str) -> None:
-    await db_manager.connect()
+    connected = await pg_manager.connect()
     try:
-        if not db_manager.is_connected:
-            print("ERROR: Database is unreachable. Cannot provision account.")
+        if not connected or not pg_manager.is_connected:
+            print("ERROR: PostgreSQL database is unreachable. Cannot provision account.")
             return
 
         payload = AdminUserCreateRequest(
@@ -39,7 +39,7 @@ async def _run(email: str, full_name: str, role: UserRole, password: str) -> Non
         user = await create_privileged_user(payload=payload, created_by_admin_id="cli-bootstrap")
         print(f"Created privileged account: id={user.id}, email={user.email}, role={user.role.value}")
     finally:
-        await db_manager.disconnect()
+        await pg_manager.disconnect()
 
 
 def main() -> None:

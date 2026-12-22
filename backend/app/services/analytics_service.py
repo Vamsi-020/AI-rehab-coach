@@ -1,27 +1,35 @@
-"""Phase 11 & Phase 15 — Rehabilitation Analytics Service.
+"""Phase 11 & Phase 15 — Rehabilitation Analytics Service (SQLAlchemy 2.x Async PostgreSQL).
 
-Computes real MongoDB-backed analytics across reporting periods (daily, weekly, monthly, all):
+Computes real PostgreSQL-backed analytics across reporting periods (daily, weekly, monthly, all):
 - Completed vs. incomplete sessions and missed scheduled routines (neutral framing)
 - Prescribed vs. completed repetitions & sets
 - Per-exercise performance breakdowns preserving active and historical exercises
-- Measured vs. unavailable metric distinction (never fabricates zero or 90% scores)
+- Measured vs. unavailable metric distinction (never fabricates scores)
 - Patient ownership scoping and single-patient PDF report assembly
-
-Disclaimers:
-- Metrics are application-defined performance indicators derived from stored records.
-- They do NOT constitute medical diagnoses or clinical recovery scores.
 """
 
-from datetime import date, datetime, timedelta
-import re
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from datetime import date, datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional, Tuple
+import uuid
 
-from bson import ObjectId
-from fastapi import HTTPException, status
+from sqlalchemy import func, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.app.database.collections import Collections
-from backend.app.database.connection import db_manager
+from backend.app.database.pg_helpers import (
+    ensure_aware_utc,
+    escape_like,
+    open_pg_session,
+    parse_uuid,
+    resolve_user_orm,
+)
 from backend.app.models.exercise_assignment import AssignmentStatus
+from backend.app.models.sql_models import (
+    ExerciseAssignmentORM,
+    ExerciseORM,
+    PatientORM,
+    RehabilitationSessionORM,
+    UserORM,
+)
 from backend.app.schemas.progress import (
     AnalyticsTrendPoint,
     DetailedProgressResponse,
@@ -32,19 +40,58 @@ from backend.app.schemas.progress import (
 from backend.app.services.exercise_service import INACTIVE_EXERCISE_SLUGS, is_exercise_active
 
 
-# ---------------------------------------------------------------------------
-# Internal helpers
-# ---------------------------------------------------------------------------
+def session_orm_to_dict(row: RehabilitationSessionORM) -> Dict[str, Any]:
+    """Convert RehabilitationSessionORM to normalized analytics dictionary."""
+    return {
+        "_id": str(row.id),
+        "id": str(row.id),
+        "patient_id": str(row.patient_user_id),
+        "patient_user_id": str(row.patient_user_id),
+        "exercise_id": str(row.exercise_id) if row.exercise_id else str(row.exercise_slug or ""),
+        "assignment_id": str(row.assignment_id) if row.assignment_id else None,
+        "exercise_slug": row.exercise_slug,
+        "exercise_name": row.exercise_name or "",
+        "started_at": ensure_aware_utc(row.started_at),
+        "completed_at": ensure_aware_utc(row.completed_at),
+        "duration_seconds": int(row.duration_seconds or 0),
+        "sets_completed": int(row.sets_completed or 0),
+        "reps_completed": int(row.reps_completed or 0),
+        "average_form_accuracy_pct": row.average_form_accuracy_pct,
+        "peak_angle_degrees": row.peak_angle_degrees,
+        "max_angle_achieved": row.max_angle_achieved,
+        "min_angle_achieved": row.min_angle_achieved,
+        "compensation_flags": list(row.compensation_flags or []),
+        "is_completed": bool(row.is_completed),
+        "client_session_id": row.client_session_id,
+        "notes": row.notes,
+        "created_at": ensure_aware_utc(row.created_at),
+        "updated_at": ensure_aware_utc(row.updated_at),
+    }
 
-def _require_sessions_collection():
-    """Return the rehabilitation_sessions collection or raise HTTP 503."""
-    col = db_manager.get_collection(Collections.REHABILITATION_SESSIONS)
-    if col is None:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Database is currently unavailable. Please try again later.",
-        )
-    return col
+
+def assignment_orm_to_dict(row: ExerciseAssignmentORM) -> Dict[str, Any]:
+    """Convert ExerciseAssignmentORM to normalized analytics dictionary."""
+    return {
+        "_id": str(row.id),
+        "id": str(row.id),
+        "patient_id": str(row.patient_user_id),
+        "therapist_id": str(row.therapist_user_id),
+        "exercise_id": str(row.exercise_id),
+        "exercise_name": row.exercise_name,
+        "exercise_slug": row.exercise_slug,
+        "target_joint": row.target_joint,
+        "affected_side": row.affected_side,
+        "prescribed_sets": int(row.prescribed_sets or 0),
+        "prescribed_reps": int(row.prescribed_reps or 0),
+        "frequency_per_week": int(row.frequency_per_week or 5),
+        "target_rom_degrees": row.target_rom_degrees,
+        "custom_instructions": row.custom_instructions,
+        "start_date": row.start_date.isoformat() if isinstance(row.start_date, date) else row.start_date,
+        "end_date": row.end_date.isoformat() if isinstance(row.end_date, date) else row.end_date,
+        "status": row.status,
+        "created_at": ensure_aware_utc(row.created_at),
+        "updated_at": ensure_aware_utc(row.updated_at),
+    }
 
 
 def resolve_period_window(
@@ -52,7 +99,7 @@ def resolve_period_window(
     now: Optional[datetime] = None,
 ) -> Tuple[str, str, Optional[datetime], int]:
     """Return normalized (period_key, date_range_label, cutoff_dt, window_days)."""
-    ref = now or datetime.utcnow()
+    ref = ensure_aware_utc(now) or datetime.now(timezone.utc)
     raw = str(period.value if hasattr(period, "value") else (period or "all")).strip().lower()
     if raw == "daily":
         return ("daily", "Last 24 Hours", ref - timedelta(days=1), 1)
@@ -64,7 +111,6 @@ def resolve_period_window(
 
 
 def _performance_label(accuracy: float) -> str:
-    """Return a plain-language performance label from a form-accuracy percentage."""
     if accuracy >= 95:
         return "Excellent"
     if accuracy >= 85:
@@ -77,17 +123,17 @@ def _performance_label(accuracy: float) -> str:
 def _doc_created_at(doc: dict) -> Optional[datetime]:
     val = doc.get("created_at") or doc.get("started_at")
     if isinstance(val, datetime):
-        return val
+        return ensure_aware_utc(val)
     if isinstance(val, str):
         try:
-            return datetime.fromisoformat(val.replace("Z", "+00:00")).replace(tzinfo=None)
+            parsed = datetime.fromisoformat(val.replace("Z", "+00:00"))
+            return ensure_aware_utc(parsed)
         except ValueError:
             return None
     return None
 
 
 def _has_valid_measured_accuracy(doc: dict) -> bool:
-    """Measured form quality requires both a non-null score and at least 1 recorded repetition."""
     return (
         doc.get("average_form_accuracy_pct") is not None
         and int(doc.get("reps_completed", 0) or 0) > 0
@@ -95,16 +141,48 @@ def _has_valid_measured_accuracy(doc: dict) -> bool:
 
 
 def _has_valid_measured_angle(doc: dict) -> bool:
-    """Measured peak joint angle requires a recorded value and at least 1 recorded repetition."""
     return (
         _session_peak_angle(doc) is not None
         and int(doc.get("reps_completed", 0) or 0) > 0
     )
 
 
-def _is_active_catalog_session(doc: dict) -> bool:
-    """Return False when a historical session belongs to a deactivated exercise slug."""
+async def load_exercise_catalog_map(db: AsyncSession) -> Dict[str, ExerciseORM]:
+    """Load exercises indexed by lowercase slug, UUID string, and legacy ID for live active checks."""
+    rows = (await db.execute(select(ExerciseORM).limit(500))).scalars().all()
+    catalog: Dict[str, ExerciseORM] = {}
+    for ex in rows:
+        if ex.slug:
+            catalog[str(ex.slug).strip().lower()] = ex
+        catalog[str(ex.id)] = ex
+        if ex.legacy_mongo_id:
+            catalog[str(ex.legacy_mongo_id).strip().lower()] = ex
+    return catalog
+
+
+def _resolve_catalog_entry(
+    record: dict,
+    exercise_catalog: Optional[Dict[str, ExerciseORM]] = None,
+) -> Optional[ExerciseORM]:
+    if not exercise_catalog:
+        return None
+    slug = str(record.get("exercise_slug") or "").strip().lower()
+    if slug and slug in exercise_catalog:
+        return exercise_catalog[slug]
+    ex_id = str(record.get("exercise_id") or "").strip()
+    if ex_id:
+        return exercise_catalog.get(ex_id) or exercise_catalog.get(ex_id.lower())
+    return None
+
+
+def _is_active_catalog_session(
+    doc: dict,
+    exercise_catalog: Optional[Dict[str, ExerciseORM]] = None,
+) -> bool:
     slug = str(doc.get("exercise_slug") or "").strip().lower()
+    ex_orm = _resolve_catalog_entry(doc, exercise_catalog)
+    if ex_orm is not None:
+        return is_exercise_active(ex_orm, slug or None)
     if slug and slug in INACTIVE_EXERCISE_SLUGS:
         return False
     return True
@@ -113,7 +191,9 @@ def _is_active_catalog_session(doc: dict) -> bool:
 def _session_peak_angle(doc: dict) -> Optional[float]:
     val = doc.get("peak_angle_degrees")
     if val is None:
-        val = doc.get("max_angle_achieved")
+        fallback = doc.get("max_angle_achieved")
+        if fallback is not None and float(fallback) > 0:
+            val = fallback
     return round(float(val), 1) if val is not None else None
 
 
@@ -121,7 +201,6 @@ def is_session_incomplete(
     doc: dict,
     assignments_by_id: Optional[Dict[str, dict]] = None,
 ) -> bool:
-    """Identify incomplete or partial sessions neutrally from stored session & prescription fields."""
     if doc.get("is_completed") is False:
         return True
     reps = int(doc.get("reps_completed", 0) or 0)
@@ -143,10 +222,11 @@ def is_session_incomplete(
 def _filter_sessions_by_cutoff(docs: List[dict], cutoff: Optional[datetime]) -> List[dict]:
     if cutoff is None:
         return list(docs)
+    cutoff_utc = ensure_aware_utc(cutoff)
     filtered: List[dict] = []
     for doc in docs:
         dt = _doc_created_at(doc)
-        if dt is not None and dt >= cutoff:
+        if dt is not None and cutoff_utc is not None and dt >= cutoff_utc:
             filtered.append(doc)
     return filtered
 
@@ -157,14 +237,22 @@ def _is_valid_assignment_doc(doc: Any) -> bool:
     )
 
 
-def _is_active_assignment_for_schedule(asgn: dict, cutoff_date: Optional[date] = None) -> bool:
+def _is_active_assignment_for_schedule(
+    asgn: dict,
+    cutoff_date: Optional[date] = None,
+    exercise_catalog: Optional[Dict[str, ExerciseORM]] = None,
+) -> bool:
     if not _is_valid_assignment_doc(asgn):
         return False
     status_val = str(asgn.get("status", AssignmentStatus.ACTIVE.value)).strip().lower()
     if status_val != AssignmentStatus.ACTIVE.value:
         return False
     slug = str(asgn.get("exercise_slug") or "").strip().lower()
-    if slug in INACTIVE_EXERCISE_SLUGS:
+    ex_orm = _resolve_catalog_entry(asgn, exercise_catalog)
+    if ex_orm is not None:
+        if not is_exercise_active(ex_orm, slug or None):
+            return False
+    elif slug in INACTIVE_EXERCISE_SLUGS:
         return False
     if cutoff_date is not None and asgn.get("end_date"):
         try:
@@ -177,9 +265,8 @@ def _is_active_assignment_for_schedule(asgn: dict, cutoff_date: Optional[date] =
 
 
 def _expected_days_in_window(asgn: dict, period_key: str, window_days: int) -> int:
-    """Compute scheduled sessions/days inside the window, clipped to assignment start/end dates."""
     freq = max(1, min(7, int(asgn.get("frequency_per_week", 5) or 5)))
-    today = datetime.utcnow().date()
+    today = datetime.now(timezone.utc).date()
     win_start = today - timedelta(days=max(0, window_days - 1))
 
     eff_start = win_start
@@ -208,7 +295,6 @@ def _expected_days_in_window(asgn: dict, period_key: str, window_days: int) -> i
         return 1
     if period_key in ("weekly", "all"):
         return min(freq, active_span_days)
-    # Monthly (30 days) scaled by active elapsed days
     return max(1, min(active_span_days, round((freq / 7.0) * active_span_days)))
 
 
@@ -217,10 +303,12 @@ def _compute_missed_and_prescribed(
     assignments: List[dict],
     period_key: str,
     window_days: int,
+    exercise_catalog: Optional[Dict[str, ExerciseORM]] = None,
 ) -> Tuple[int, int, int, Optional[float], Optional[float]]:
-    """Return (prescribed_reps_total, prescribed_sets_total, missed_routines_count, consistency_pct, reps_completion_pct)."""
-    cutoff_date = datetime.utcnow().date() - timedelta(days=window_days) if period_key != "all" else None
-    active_schedules = [a for a in assignments if _is_active_assignment_for_schedule(a, cutoff_date)]
+    cutoff_date = datetime.now(timezone.utc).date() - timedelta(days=window_days) if period_key != "all" else None
+    active_schedules = [
+        a for a in assignments if _is_active_assignment_for_schedule(a, cutoff_date, exercise_catalog)
+    ]
 
     prescribed_reps_total = 0
     prescribed_sets_total = 0
@@ -236,8 +324,7 @@ def _compute_missed_and_prescribed(
         prescribed_reps_total += exp_sessions * p_sets * p_reps
         expected_sessions_max = max(expected_sessions_max, exp_sessions)
 
-    active_docs = [d for d in period_docs if _is_active_catalog_session(d)]
-    # Only sessions where at least 1 repetition was performed count toward active workout days
+    active_docs = [d for d in period_docs if _is_active_catalog_session(d, exercise_catalog)]
     workout_docs = [d for d in active_docs if int(d.get("reps_completed", 0) or 0) > 0]
     total_reps_completed = sum(int(d.get("reps_completed", 0) or 0) for d in active_docs)
 
@@ -278,11 +365,10 @@ def _doc_to_history_item(
     doc: dict,
     assignments_by_id: Optional[Dict[str, dict]] = None,
 ) -> SessionHistoryItem:
-    """Convert a raw MongoDB session document to a SessionHistoryItem."""
     has_measured = _has_valid_measured_accuracy(doc)
     measured_acc = round(float(doc["average_form_accuracy_pct"]), 1) if has_measured else None
     accuracy = measured_acc if measured_acc is not None else 0.0
-    created_at = _doc_created_at(doc) or datetime.utcnow()
+    created_at = _doc_created_at(doc) or datetime.now(timezone.utc)
     return SessionHistoryItem(
         id=str(doc["_id"]),
         exercise_name=doc.get("exercise_name", ""),
@@ -301,14 +387,13 @@ def _doc_to_history_item(
 
 
 def _compute_streak(docs: list) -> int:
-    """Count consecutive calendar days (UTC) that have at least one session."""
     if not docs:
         return 0
     session_dates = sorted(
         {dt.date() for d in docs if (dt := _doc_created_at(d)) is not None},
         reverse=True,
     )
-    today = datetime.utcnow().date()
+    today = datetime.now(timezone.utc).date()
     streak = 0
     expected = today
     for dt in session_dates:
@@ -320,74 +405,19 @@ def _compute_streak(docs: list) -> int:
     return streak
 
 
-async def _resolve_patient_id_variants_and_profile(
-    patient_user_id: str,
-) -> Tuple[List[Any], Optional[dict]]:
-    """Safely resolve both string/ObjectId variants across users._id and patients._id."""
-    variants: List[Any] = [patient_user_id]
-    if ObjectId.is_valid(patient_user_id):
-        variants.append(ObjectId(patient_user_id))
-
-    patient_doc: Optional[dict] = None
-    patients_col = db_manager.get_collection(Collections.PATIENTS)
-    if patients_col is not None and hasattr(patients_col, "find_one"):
-        try:
-            p_filters: List[Dict[str, Any]] = [{"user_id": patient_user_id}]
-            if ObjectId.is_valid(patient_user_id):
-                oid = ObjectId(patient_user_id)
-                p_filters.append({"user_id": oid})
-                p_filters.append({"_id": oid})
-            candidate = await patients_col.find_one({"$or": p_filters})
-            if isinstance(candidate, dict) and ("user_id" in candidate or "assigned_therapist_id" in candidate):
-                patient_doc = candidate
-                for key in ("_id", "user_id"):
-                    val = candidate.get(key)
-                    if val is not None:
-                        if val not in variants:
-                            variants.append(val)
-                        val_str = str(val)
-                        if val_str not in variants:
-                            variants.append(val_str)
-                        if ObjectId.is_valid(val_str) and ObjectId(val_str) not in variants:
-                            variants.append(ObjectId(val_str))
-        except Exception:
-            patient_doc = None
-    return variants, patient_doc
-
-
-async def _fetch_patient_assignments(id_variants: List[Any]) -> List[dict]:
-    """Safely fetch assignments scoped strictly to the resolved patient ID variants."""
-    assignments_col = db_manager.get_collection(Collections.EXERCISE_ASSIGNMENTS)
-    if assignments_col is None:
-        return []
-    try:
-        cursor = assignments_col.find({"patient_id": {"$in": id_variants}})
-        if hasattr(cursor, "sort"):
-            cursor = cursor.sort("created_at", -1)
-        raw_docs = await cursor.to_list(length=100)
-        return [d for d in (raw_docs or []) if _is_valid_assignment_doc(d)]
-    except Exception:
-        return []
-
-
-# ---------------------------------------------------------------------------
-# Public aggregation helpers (reused by patient, clinician, and PDF report flows)
-# ---------------------------------------------------------------------------
-
 def build_exercise_breakdown(
     all_docs: list,
     assignments: Optional[List[dict]] = None,
     period: str = "all",
     window_days: int = 7,
+    exercise_catalog: Optional[Dict[str, ExerciseORM]] = None,
 ) -> List[ExerciseAnalyticsSummary]:
-    """Compute per-exercise summaries from session & prescription docs sorted newest-first."""
     assignments = [a for a in (assignments or []) if _is_valid_assignment_doc(a)]
     assignments_by_id = {str(a["_id"]): a for a in assignments if a.get("_id")}
 
-    # Group prescribed volume by exercise_name / slug
     prescribed_by_name: Dict[str, Dict[str, Any]] = {}
     for asgn in assignments:
-        if not _is_active_assignment_for_schedule(asgn):
+        if not _is_active_assignment_for_schedule(asgn, exercise_catalog=exercise_catalog):
             continue
         name = asgn.get("exercise_name") or asgn.get("exercise_slug") or "Unknown"
         slug = asgn.get("exercise_slug")
@@ -429,7 +459,12 @@ def build_exercise_breakdown(
     for name in all_names:
         docs = grouped.get(name, [])
         slug = slug_by_name.get(name) or prescribed_by_name.get(name, {}).get("slug")
-        is_active = is_exercise_active(None, slug) if slug else True
+        norm_slug = str(slug or "").strip().lower()
+        ex_orm = exercise_catalog.get(norm_slug) if (exercise_catalog and norm_slug) else None
+        if ex_orm is not None:
+            is_active = is_exercise_active(ex_orm, norm_slug)
+        else:
+            is_active = is_exercise_active(None, slug) if slug else True
 
         accuracies = [
             float(d["average_form_accuracy_pct"])
@@ -507,8 +542,8 @@ def evaluate_patient_review_status(
     assignments: List[dict],
     period_key: str = "weekly",
     window_days: int = 7,
+    exercise_catalog: Optional[Dict[str, ExerciseORM]] = None,
 ) -> Dict[str, Any]:
-    """Determine neutrally whether an assigned patient may need a physiotherapist progress review."""
     assignments_by_id = {str(a["_id"]): a for a in assignments if _is_valid_assignment_doc(a) and a.get("_id")}
     incomplete_count = sum(1 for d in period_docs if is_session_incomplete(d, assignments_by_id))
     (
@@ -517,7 +552,13 @@ def evaluate_patient_review_status(
         missed_routines,
         consistency_pct,
         _,
-    ) = _compute_missed_and_prescribed(period_docs, assignments, period_key, window_days)
+    ) = _compute_missed_and_prescribed(
+        period_docs,
+        assignments,
+        period_key,
+        window_days,
+        exercise_catalog=exercise_catalog,
+    )
 
     reasons: List[str] = []
     if missed_routines > 0:
@@ -544,15 +585,15 @@ def summarize_sessions_analytics(
     all_docs: list,
     period: Optional[str] = None,
     assignments: Optional[List[dict]] = None,
+    exercise_catalog: Optional[Dict[str, ExerciseORM]] = None,
 ) -> DetailedProgressResponse:
-    """Compute aggregated progress analytics and chart series from stored session docs."""
     period_key, date_range_label, cutoff, window_days = resolve_period_window(period)
     valid_assignments = [a for a in (assignments or []) if _is_valid_assignment_doc(a)]
     assignments_by_id = {str(a["_id"]): a for a in valid_assignments if a.get("_id")}
 
     period_docs = _filter_sessions_by_cutoff(all_docs, cutoff)
-    active_period_docs = [d for d in period_docs if _is_active_catalog_session(d)]
-    inactive_period_docs = [d for d in period_docs if not _is_active_catalog_session(d)]
+    active_period_docs = [d for d in period_docs if _is_active_catalog_session(d, exercise_catalog)]
+    inactive_period_docs = [d for d in period_docs if not _is_active_catalog_session(d, exercise_catalog)]
     session_count = len(active_period_docs)
 
     (
@@ -561,7 +602,13 @@ def summarize_sessions_analytics(
         missed_routines_count,
         consistency_pct,
         reps_completion_pct,
-    ) = _compute_missed_and_prescribed(period_docs, valid_assignments, period_key, window_days)
+    ) = _compute_missed_and_prescribed(
+        period_docs,
+        valid_assignments,
+        period_key,
+        window_days,
+        exercise_catalog=exercise_catalog,
+    )
 
     unavailable_notices: List[str] = []
     if inactive_period_docs:
@@ -609,6 +656,7 @@ def summarize_sessions_analytics(
                 valid_assignments,
                 period=period_key,
                 window_days=window_days,
+                exercise_catalog=exercise_catalog,
             ),
             recent_sessions=[_doc_to_history_item(doc, assignments_by_id) for doc in period_docs[:10]],
             unavailable_notices=unavailable_notices,
@@ -665,7 +713,7 @@ def summarize_sessions_analytics(
             f"{missed_routines_count} scheduled day(s) without logged repetitions in {date_range_label.lower()}."
         )
 
-    week_ago = datetime.utcnow() - timedelta(days=7)
+    week_ago = datetime.now(timezone.utc) - timedelta(days=7)
     sessions_this_week = sum(
         1 for d in all_docs
         if int(d.get("reps_completed", 0) or 0) > 0 and (dt := _doc_created_at(d)) is not None and dt >= week_ago
@@ -732,6 +780,7 @@ def summarize_sessions_analytics(
             valid_assignments,
             period=period_key,
             window_days=window_days,
+            exercise_catalog=exercise_catalog,
         ),
         recent_sessions=[_doc_to_history_item(doc, assignments_by_id) for doc in period_docs[:10]],
         unavailable_notices=unavailable_notices,
@@ -743,9 +792,78 @@ def summarize_sessions_analytics(
     )
 
 
-# ---------------------------------------------------------------------------
-# Public service endpoints
-# ---------------------------------------------------------------------------
+async def resolve_patient_user_uuid_and_profile(
+    db: AsyncSession,
+    patient_id: str,
+) -> Tuple[Optional[uuid.UUID], Optional[PatientORM], Optional[UserORM]]:
+    """Resolve patient user UUID, PatientORM profile, and UserORM from either user ID or profile ID."""
+    uid = parse_uuid(patient_id)
+    user_row = await resolve_user_orm(db, patient_id)
+    if user_row is not None:
+        profile = (
+            await db.execute(select(PatientORM).where(PatientORM.user_id == user_row.id))
+        ).scalar_one_or_none()
+        return user_row.id, profile, user_row
+
+    if uid is not None:
+        profile = (
+            await db.execute(select(PatientORM).where(PatientORM.id == uid))
+        ).scalar_one_or_none()
+        if profile is not None:
+            user_row = (
+                await db.execute(select(UserORM).where(UserORM.id == profile.user_id))
+            ).scalar_one_or_none()
+            return profile.user_id, profile, user_row
+
+    profile = (
+        await db.execute(
+            select(PatientORM).where(PatientORM.legacy_mongo_id == str(patient_id).strip().lower())
+        )
+    ).scalar_one_or_none()
+    if profile is not None:
+        user_row = (
+            await db.execute(select(UserORM).where(UserORM.id == profile.user_id))
+        ).scalar_one_or_none()
+        return profile.user_id, profile, user_row
+
+    return None, None, None
+
+
+async def _fetch_patient_sessions_and_assignments(
+    db: AsyncSession,
+    patient_id: str,
+    exercise_filter: Optional[str] = None,
+) -> Tuple[List[dict], List[dict], Optional[PatientORM], Optional[UserORM]]:
+    patient_uuid, profile, user_row = await resolve_patient_user_uuid_and_profile(db, patient_id)
+    if patient_uuid is None:
+        return [], [], profile, user_row
+
+    stmt = (
+        select(RehabilitationSessionORM)
+        .where(RehabilitationSessionORM.patient_user_id == patient_uuid)
+        .order_by(RehabilitationSessionORM.created_at.desc())
+    )
+    if exercise_filter:
+        term = escape_like(exercise_filter.strip())
+        stmt = stmt.where(RehabilitationSessionORM.exercise_name.ilike(f"%{term}%", escape="\\"))
+
+    session_rows = (await db.execute(stmt.limit(1000))).scalars().all()
+    assignment_rows = (
+        await db.execute(
+            select(ExerciseAssignmentORM)
+            .where(ExerciseAssignmentORM.patient_user_id == patient_uuid)
+            .order_by(ExerciseAssignmentORM.created_at.desc())
+            .limit(100)
+        )
+    ).scalars().all()
+
+    return (
+        [session_orm_to_dict(r) for r in session_rows],
+        [assignment_orm_to_dict(r) for r in assignment_rows],
+        profile,
+        user_row,
+    )
+
 
 async def get_session_history(
     patient_id: str,
@@ -754,34 +872,60 @@ async def get_session_history(
     exercise_filter: Optional[str] = None,
 ) -> SessionHistoryResponse:
     """Return paginated session history scoped to the authenticated patient."""
-    collection = _require_sessions_collection()
-    id_variants, _ = await _resolve_patient_id_variants_and_profile(patient_id)
-    assignments = await _fetch_patient_assignments(id_variants)
-    assignments_by_id = {str(a["_id"]): a for a in assignments if a.get("_id")}
-
     page = max(1, page)
     page_size = max(1, min(50, page_size))
-    skip = (page - 1) * page_size
+    offset = (page - 1) * page_size
 
-    id_query: Any = patient_id if len(id_variants) <= 2 else {"$in": id_variants}
-    query: dict = {"patient_id": id_query if isinstance(id_query, dict) else {"$in": id_variants}}
-    if exercise_filter:
-        query["exercise_name"] = {"$regex": re.escape(exercise_filter.strip()), "$options": "i"}
+    async with open_pg_session() as db:
+        patient_uuid, _, _ = await resolve_patient_user_uuid_and_profile(db, patient_id)
+        if patient_uuid is None:
+            return SessionHistoryResponse(
+                sessions=[],
+                total=0,
+                page=page,
+                page_size=page_size,
+                exercise_filter=exercise_filter,
+            )
 
-    total = await collection.count_documents(query)
+        conditions = [RehabilitationSessionORM.patient_user_id == patient_uuid]
+        if exercise_filter:
+            term = escape_like(exercise_filter.strip())
+            conditions.append(RehabilitationSessionORM.exercise_name.ilike(f"%{term}%", escape="\\"))
 
-    cursor = collection.find(query).sort("created_at", -1).skip(skip).limit(page_size)
-    docs = await cursor.to_list(length=page_size)
+        total = int(
+            (await db.execute(select(func.count(RehabilitationSessionORM.id)).where(*conditions))).scalar_one()
+            or 0
+        )
+        rows = (
+            await db.execute(
+                select(RehabilitationSessionORM)
+                .where(*conditions)
+                .order_by(RehabilitationSessionORM.created_at.desc())
+                .offset(offset)
+                .limit(page_size)
+            )
+        ).scalars().all()
 
-    sessions = [_doc_to_history_item(doc, assignments_by_id) for doc in docs]
+        asgn_rows = (
+            await db.execute(
+                select(ExerciseAssignmentORM)
+                .where(ExerciseAssignmentORM.patient_user_id == patient_uuid)
+                .limit(100)
+            )
+        ).scalars().all()
+        assignments_by_id = {str(a.id): assignment_orm_to_dict(a) for a in asgn_rows}
 
-    return SessionHistoryResponse(
-        sessions=sessions,
-        total=total,
-        page=page,
-        page_size=page_size,
-        exercise_filter=exercise_filter,
-    )
+        sessions = [
+            _doc_to_history_item(session_orm_to_dict(r), assignments_by_id)
+            for r in rows
+        ]
+        return SessionHistoryResponse(
+            sessions=sessions,
+            total=total,
+            page=page,
+            page_size=page_size,
+            exercise_filter=exercise_filter,
+        )
 
 
 async def get_exercise_progress(
@@ -790,25 +934,20 @@ async def get_exercise_progress(
     period: Optional[str] = None,
 ) -> List[ExerciseAnalyticsSummary]:
     """Return per-exercise performance breakdowns for the authenticated patient."""
-    collection = _require_sessions_collection()
-    id_variants, _ = await _resolve_patient_id_variants_and_profile(patient_id)
-    assignments = await _fetch_patient_assignments(id_variants)
-
-    query: dict = {"patient_id": {"$in": id_variants}}
-    if exercise_name:
-        query["exercise_name"] = {"$regex": re.escape(exercise_name.strip()), "$options": "i"}
-
-    cursor = collection.find(query).sort("created_at", -1)
-    all_docs = await cursor.to_list(length=1000)
-
-    period_key, _, cutoff, window_days = resolve_period_window(period)
-    period_docs = _filter_sessions_by_cutoff(all_docs, cutoff)
-    return build_exercise_breakdown(
-        period_docs,
-        assignments,
-        period=period_key,
-        window_days=window_days,
-    )
+    async with open_pg_session() as db:
+        all_docs, assignments, _, _ = await _fetch_patient_sessions_and_assignments(
+            db, patient_id, exercise_filter=exercise_name
+        )
+        ex_catalog = await load_exercise_catalog_map(db)
+        period_key, _, cutoff, window_days = resolve_period_window(period)
+        period_docs = _filter_sessions_by_cutoff(all_docs, cutoff)
+        return build_exercise_breakdown(
+            period_docs,
+            assignments,
+            period=period_key,
+            window_days=window_days,
+            exercise_catalog=ex_catalog,
+        )
 
 
 async def get_detailed_analytics(
@@ -816,18 +955,16 @@ async def get_detailed_analytics(
     period: Optional[str] = None,
 ) -> DetailedProgressResponse:
     """Compute the full analytics summary for the authenticated patient."""
-    collection = _require_sessions_collection()
-    id_variants, _ = await _resolve_patient_id_variants_and_profile(patient_id)
-    assignments = await _fetch_patient_assignments(id_variants)
-
-    cursor = collection.find({"patient_id": {"$in": id_variants}}).sort("created_at", -1)
-    all_docs = await cursor.to_list(length=1000)
-    return summarize_sessions_analytics(
-        patient_id=patient_id,
-        all_docs=all_docs,
-        period=period,
-        assignments=assignments,
-    )
+    async with open_pg_session() as db:
+        all_docs, assignments, _, _ = await _fetch_patient_sessions_and_assignments(db, patient_id)
+        ex_catalog = await load_exercise_catalog_map(db)
+        return summarize_sessions_analytics(
+            patient_id=patient_id,
+            all_docs=all_docs,
+            period=period,
+            assignments=assignments,
+            exercise_catalog=ex_catalog,
+        )
 
 
 async def build_patient_report_payload(
@@ -837,38 +974,39 @@ async def build_patient_report_payload(
     condition: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Assemble strict single-patient dictionary passed to PDF report generation."""
-    summary = await get_detailed_analytics(patient_id=patient_id, period=period or "weekly")
-    _, patient_doc = await _resolve_patient_id_variants_and_profile(patient_id)
+    async with open_pg_session() as db:
+        all_docs, assignments, profile, user_row = await _fetch_patient_sessions_and_assignments(
+            db, patient_id
+        )
+        ex_catalog = await load_exercise_catalog_map(db)
+        summary = summarize_sessions_analytics(
+            patient_id=patient_id,
+            all_docs=all_docs,
+            period=period or "weekly",
+            assignments=assignments,
+            exercise_catalog=ex_catalog,
+        )
 
-    resolved_name = patient_name
-    if not resolved_name:
-        users_col = db_manager.get_collection(Collections.USERS)
-        if users_col is not None and ObjectId.is_valid(patient_id):
-            u_doc = await users_col.find_one({"_id": ObjectId(patient_id)}, {"full_name": 1, "name": 1})
-            if isinstance(u_doc, dict):
-                resolved_name = u_doc.get("full_name") or u_doc.get("name")
+        resolved_name = patient_name or (user_row.full_name or user_row.name if user_row else None)
+        resolved_condition = condition or (profile.injury_condition if profile else None)
 
-    resolved_condition = condition or (
-        patient_doc.get("injury_condition") if isinstance(patient_doc, dict) else None
-    )
-
-    return {
-        "patient_id": patient_id,
-        "patient_name": resolved_name or "Patient",
-        "condition": resolved_condition or "Rehabilitation Program",
-        "period": summary.period,
-        "date_range_label": summary.date_range_label,
-        "generated_at": datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC"),
-        "completed_sessions_count": summary.completed_sessions_count,
-        "incomplete_sessions_count": summary.incomplete_sessions_count,
-        "missed_routines_count": summary.missed_routines_count,
-        "total_reps_completed": summary.total_reps_completed,
-        "prescribed_reps_total": summary.prescribed_reps_total,
-        "consistency_pct": summary.consistency_pct,
-        "avg_form_accuracy_pct": summary.measured_form_accuracy_pct,
-        "peak_angle_degrees": summary.peak_angle_degrees,
-        "total_duration_seconds": summary.total_duration_seconds,
-        "exercise_breakdown": [ex.model_dump() for ex in summary.exercise_breakdown],
-        "sessions": [s.model_dump() for s in summary.recent_sessions],
-        "unavailable_notices": summary.unavailable_notices,
-    }
+        return {
+            "patient_id": patient_id,
+            "patient_name": resolved_name or "Patient",
+            "condition": resolved_condition or "Rehabilitation Program",
+            "period": summary.period,
+            "date_range_label": summary.date_range_label,
+            "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+            "completed_sessions_count": summary.completed_sessions_count,
+            "incomplete_sessions_count": summary.incomplete_sessions_count,
+            "missed_routines_count": summary.missed_routines_count,
+            "total_reps_completed": summary.total_reps_completed,
+            "prescribed_reps_total": summary.prescribed_reps_total,
+            "consistency_pct": summary.consistency_pct,
+            "avg_form_accuracy_pct": summary.measured_form_accuracy_pct,
+            "peak_angle_degrees": summary.peak_angle_degrees,
+            "total_duration_seconds": summary.total_duration_seconds,
+            "exercise_breakdown": [ex.model_dump() for ex in summary.exercise_breakdown],
+            "sessions": [s.model_dump() for s in summary.recent_sessions],
+            "unavailable_notices": summary.unavailable_notices,
+        }

@@ -15,8 +15,29 @@ from backend.app.core.middleware import (
     SecurityHeadersMiddleware,
     UnhandledExceptionMiddleware,
 )
-from backend.app.database.connection import db_manager
+from backend.app.database.pg_connection import (
+    pg_manager,
+    reset_db_request_context,
+    set_db_request_context,
+)
 from backend.app.routes.api_v1 import api_v1_router
+
+
+class _RequestRLSContextResetMiddleware:
+    """Pure ASGI middleware guaranteeing per-request RLS ContextVars are cleanly reset."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+        tokens = set_db_request_context(user_id=None, user_role=None, auth_stage=None)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            reset_db_request_context(tokens)
 
 
 @asynccontextmanager
@@ -34,13 +55,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             "Ensure a high-entropy secret is configured in backend/.env for production."
         )
 
-    # Initialize async MongoDB connection
-    await db_manager.connect()
+    # Initialize primary async PostgreSQL / Supabase connection
+    await pg_manager.connect()
 
     yield
 
-    # Cleanly close MongoDB connection
-    await db_manager.disconnect()
+    # Cleanly close active PostgreSQL connection pool
+    await pg_manager.disconnect()
     logger.info(f"Shutting down {settings.PROJECT_NAME}...")
 
 
@@ -122,6 +143,9 @@ def create_application(frontend_dist_dir: Optional[Path] = None) -> FastAPI:
             allow_headers=["Authorization", "Content-Type", "Accept", "Origin", "X-Requested-With"],
             expose_headers=["Content-Length", "X-Request-ID"],
         )
+
+    # Outermost ASGI middleware guarantees clean per-request RLS ContextVar isolation & reset
+    app.add_middleware(_RequestRLSContextResetMiddleware)
 
     # Register custom and global exception handlers
     register_exception_handlers(app)

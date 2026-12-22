@@ -18,11 +18,18 @@ app = create_application()
 
 
 if __name__ == "__main__":
+    uvicorn_kwargs = {
+        "host": settings.HOST,
+        "port": settings.PORT,
+        "reload": settings.DEBUG,
+        "proxy_headers": settings.TRUST_PROXY_HEADERS,
+        "log_level": settings.LOG_LEVEL.lower(),
+    }
+    if sys.platform == "win32":
+        # Respect WindowsSelectorEventLoopPolicy when launched directly via `python -m backend.main`.
+        uvicorn_kwargs["loop"] = "none"
+
     uvicorn.run(
         "backend.main:app" if settings.DEBUG else app,
-        host=settings.HOST,
-        port=settings.PORT,
-        reload=settings.DEBUG,
-        proxy_headers=settings.TRUST_PROXY_HEADERS,
-        log_level=settings.LOG_LEVEL.lower(),
+        **uvicorn_kwargs,
     )

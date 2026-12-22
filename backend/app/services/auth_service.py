@@ -1,20 +1,29 @@
-"""Authentication service layer.
+"""Authentication service layer (SQLAlchemy 2.x Async PostgreSQL).
 
 Encapsulates all business logic for registration, login, and user lookup.
-Routes should call these functions rather than touching the database directly.
+Routes call these functions rather than touching the database directly.
 """
 
-from datetime import datetime
-from typing import Optional
+from datetime import datetime, timezone
+from typing import Optional, Union
+import uuid
 
-from bson import ObjectId
 from fastapi import HTTPException, status
-from pymongo.errors import DuplicateKeyError
+from sqlalchemy import func, or_, select, text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.core.logging import logger
 from backend.app.core.security import create_access_token, hash_password, verify_password
-from backend.app.database.collections import Collections
-from backend.app.database.connection import db_manager
+from backend.app.database.pg_helpers import (
+    ensure_aware_utc,
+    has_pg_private_function,
+    open_pg_session,
+    resolve_user_by_email,
+    resolve_user_orm,
+    user_orm_to_dict,
+)
+from backend.app.models.sql_models import UserORM
 from backend.app.models.user import UserRole, UserStatus
 from backend.app.schemas.auth import (
     AdminUserCreateRequest,
@@ -25,43 +34,38 @@ from backend.app.schemas.auth import (
 )
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-def _user_doc_to_response(doc: dict) -> UserResponse:
-    """Convert a raw MongoDB user document to a safe :class:`UserResponse`.
+def _user_doc_to_response(user: Union[UserORM, dict]) -> UserResponse:
+    """Convert a UserORM instance or safe user dict to :class:`UserResponse`.
 
     The ``hashed_password`` field is intentionally excluded.
     """
-    full_name = doc.get("full_name") or doc.get("name") or ""
+    if isinstance(user, UserORM):
+        full_name = user.full_name or user.name or ""
+        return UserResponse(
+            id=str(user.id),
+            full_name=full_name,
+            name=full_name,
+            email=user.email,
+            role=user.role,
+            is_active=bool(user.is_active),
+            status=user.status or "active",
+            created_at=ensure_aware_utc(user.created_at) or datetime.now(timezone.utc),
+            updated_at=ensure_aware_utc(user.updated_at),
+        )
+
+    full_name = user.get("full_name") or user.get("name") or ""
     return UserResponse(
-        id=str(doc["_id"]),
+        id=str(user.get("id") or user.get("_id")),
         full_name=full_name,
         name=full_name,
-        email=doc["email"],
-        role=doc["role"],
-        is_active=doc.get("is_active", True),
-        status=doc.get("status", "active"),
-        created_at=doc.get("created_at", datetime.utcnow()),
-        updated_at=doc.get("updated_at"),
+        email=user["email"],
+        role=user["role"],
+        is_active=user.get("is_active", True),
+        status=user.get("status", "active"),
+        created_at=ensure_aware_utc(user.get("created_at")) or datetime.now(timezone.utc),
+        updated_at=ensure_aware_utc(user.get("updated_at")),
     )
 
-
-def _require_collection():
-    """Return the users collection or raise HTTP 503."""
-    collection = db_manager.get_collection(Collections.USERS)
-    if collection is None:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Database is currently unavailable. Please try again later.",
-        )
-    return collection
-
-
-# ---------------------------------------------------------------------------
-# Service functions
-# ---------------------------------------------------------------------------
 
 async def _create_user_account(
     *,
@@ -69,42 +73,52 @@ async def _create_user_account(
     full_name: str,
     password: str,
     role: UserRole,
-) -> dict:
-    """Persist a new user document with bcrypt hashing and duplicate-email protection."""
-    collection = _require_collection()
+    session: Optional[AsyncSession] = None,
+) -> UserORM:
+    """Persist a new UserORM row with bcrypt hashing and duplicate-email protection."""
+    normalized_email = str(email).strip().lower()
+    clean_name = str(full_name).strip()
 
-    existing = await collection.find_one({"email": email})
-    if existing is not None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="An account with that email address already exists.",
+    async with open_pg_session(session) as db:
+        existing_res = await db.execute(
+            select(UserORM).where(
+                or_(
+                    func.lower(UserORM.email) == normalized_email,
+                    UserORM.email == str(email).strip(),
+                )
+            )
         )
+        if existing_res.scalar_one_or_none() is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An account with that email address already exists.",
+            )
 
-    password_hash = hash_password(password)
-    now = datetime.utcnow()
-    user_doc = {
-        "_id": ObjectId(),
-        "email": email,
-        "full_name": full_name,
-        "name": full_name,
-        "hashed_password": password_hash,
-        "role": role.value,
-        "status": UserStatus.ACTIVE.value,
-        "is_active": True,
-        "avatar_url": None,
-        "created_at": now,
-        "updated_at": now,
-    }
-
-    try:
-        await collection.insert_one(user_doc)
-    except DuplicateKeyError:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="An account with that email address already exists.",
+        now = datetime.now(timezone.utc)
+        user = UserORM(
+            id=uuid.uuid4(),
+            email=normalized_email,
+            full_name=clean_name,
+            name=clean_name,
+            hashed_password=hash_password(password),
+            role=role.value,
+            status=UserStatus.ACTIVE.value,
+            is_active=True,
+            avatar_url=None,
+            created_at=now,
+            updated_at=now,
         )
-
-    return user_doc
+        db.add(user)
+        try:
+            await db.flush()
+            await db.refresh(user)
+        except IntegrityError:
+            await db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An account with that email address already exists.",
+            )
+        return user
 
 
 async def register_user(payload: RegisterRequest) -> UserResponse:
@@ -122,14 +136,52 @@ async def register_user(payload: RegisterRequest) -> UserResponse:
             ),
         )
 
-    user_doc = await _create_user_account(
-        email=payload.email,
-        full_name=payload.full_name,
-        password=payload.password,
-        role=UserRole.PATIENT,
-    )
-    logger.info(f"New patient user registered: id={user_doc['_id']}, role={user_doc['role']}")
-    return _user_doc_to_response(user_doc)
+    normalized_email = str(payload.email).strip().lower()
+    clean_name = str(payload.full_name).strip()
+    async with open_pg_session() as db:
+        if await has_pg_private_function(db, "register_patient_account"):
+            new_uid = uuid.uuid4()
+            try:
+                row = (
+                    await db.execute(
+                        text(
+                            "SELECT id, email, full_name, name, role, status, is_active, created_at, updated_at "
+                            "FROM app_private.register_patient_account(:p_id, :p_email, :p_full_name, :p_hashed_pw)"
+                        ),
+                        {
+                            "p_id": new_uid,
+                            "p_email": normalized_email,
+                            "p_full_name": clean_name,
+                            "p_hashed_pw": hash_password(payload.password),
+                        },
+                    )
+                ).mappings().first()
+            except Exception as exc:
+                await db.rollback()
+                msg = str(exc).lower()
+                if "unique" in msg or "duplicate" in msg or "already exists" in msg:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="An account with that email address already exists.",
+                    ) from exc
+                raise
+            if row is None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="An account with that email address already exists.",
+                )
+            logger.info(f"New patient user registered: id={row['id']}, role={row['role']}")
+            return _user_doc_to_response(dict(row))
+
+        user = await _create_user_account(
+            email=payload.email,
+            full_name=payload.full_name,
+            password=payload.password,
+            role=UserRole.PATIENT,
+            session=db,
+        )
+        logger.info(f"New patient user registered: id={user.id}, role={user.role}")
+        return _user_doc_to_response(user)
 
 
 async def create_privileged_user(
@@ -137,7 +189,7 @@ async def create_privileged_user(
     created_by_admin_id: str,
 ) -> UserResponse:
     """Create a user account (including privileged clinician/admin roles) by an admin."""
-    user_doc = await _create_user_account(
+    user = await _create_user_account(
         email=payload.email,
         full_name=payload.full_name,
         password=payload.password,
@@ -145,72 +197,107 @@ async def create_privileged_user(
     )
     logger.info(
         f"Privileged user provisioned by admin={created_by_admin_id}: "
-        f"id={user_doc['_id']}, role={user_doc['role']}"
+        f"id={user.id}, role={user.role}"
     )
-    return _user_doc_to_response(user_doc)
+    return _user_doc_to_response(user)
 
 
 async def login_user(payload: LoginRequest) -> TokenResponse:
-    """Authenticate a user and return a JWT access token.
-
-    Steps:
-    1. Fetch the user document by email.
-    2. Verify the password with bcrypt (constant-time comparison).
-    3. Check the account is active.
-    4. Issue a signed JWT carrying the user ID and role.
-    5. Return :class:`TokenResponse` — password hash is never included.
-
-    Raises:
-        HTTP 401  — invalid credentials (deliberately vague).
-        HTTP 403  — account is disabled.
-        HTTP 503  — database unavailable.
-    """
-    collection = _require_collection()
-
-    # Generic error to avoid leaking account existence
+    """Authenticate a user and return a JWT access token."""
     invalid_credentials = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Incorrect email or password.",
         headers={"WWW-Authenticate": "Bearer"},
     )
 
-    # 1. Look up user
-    user_doc = await collection.find_one({"email": payload.email})
-    if user_doc is None:
-        raise invalid_credentials
+    normalized_email = str(payload.email).strip().lower()
+    async with open_pg_session() as db:
+        if await has_pg_private_function(db, "get_login_challenge"):
+            challenge = (
+                await db.execute(
+                    text(
+                        "SELECT id, email, full_name, name, role, status, is_active, "
+                        "hashed_password, created_at, updated_at "
+                        "FROM app_private.get_login_challenge(:p_email)"
+                    ),
+                    {"p_email": str(payload.email).strip()},
+                )
+            ).mappings().first()
+            if challenge is None:
+                raise invalid_credentials
+            if not verify_password(payload.password, challenge["hashed_password"]):
+                raise invalid_credentials
+            user_status = str(challenge["status"] or "active").strip().lower()
+            if not challenge["is_active"] or user_status in {"inactive", "disabled", "suspended"}:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="This account has been deactivated.",
+                )
+            user_id = str(challenge["id"])
+            role_value = str(challenge["role"] or UserRole.PATIENT.value).strip().lower()
+            safe_user_dict = {
+                "id": user_id,
+                "email": challenge["email"],
+                "full_name": challenge["full_name"],
+                "name": challenge["name"],
+                "role": role_value,
+                "status": challenge["status"],
+                "is_active": bool(challenge["is_active"]),
+                "created_at": challenge["created_at"],
+                "updated_at": challenge["updated_at"],
+            }
+            token = create_access_token(
+                subject=user_id,
+                extra_claims={"role": role_value, "email": challenge["email"]},
+            )
+            logger.info(f"User logged in: id={user_id}, role={role_value}")
+            return TokenResponse(
+                access_token=token,
+                token_type="bearer",
+                user=_user_doc_to_response(safe_user_dict),
+            )
 
-    # 2. Verify password — bcrypt constant-time check
-    if not verify_password(payload.password, user_doc["hashed_password"]):
-        raise invalid_credentials
-
-    # 3. Account status check
-    user_status = str(user_doc.get("status", "active")).strip().lower()
-    if not user_doc.get("is_active", True) or user_status in {"inactive", "disabled", "suspended"}:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="This account has been deactivated.",
+        res = await db.execute(
+            select(UserORM).where(
+                or_(
+                    func.lower(UserORM.email) == normalized_email,
+                    UserORM.email == str(payload.email).strip(),
+                )
+            )
         )
+        user = res.scalar_one_or_none()
+        if user is None:
+            raise invalid_credentials
 
-    # 4. Issue JWT
-    user_id = str(user_doc["_id"])
-    role_value = str(user_doc.get("role", UserRole.PATIENT.value)).strip().lower()
-    token = create_access_token(
-        subject=user_id,
-        extra_claims={"role": role_value, "email": user_doc["email"]},
-    )
+        if not verify_password(payload.password, user.hashed_password):
+            raise invalid_credentials
 
-    logger.info(f"User logged in: id={user_id}, role={role_value}")
+        user_status = str(user.status or "active").strip().lower()
+        if not user.is_active or user_status in {"inactive", "disabled", "suspended"}:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This account has been deactivated.",
+            )
 
-    return TokenResponse(
-        access_token=token,
-        token_type="bearer",
-        user=_user_doc_to_response(user_doc),
-    )
+        user_id = str(user.id)
+        role_value = str(user.role or UserRole.PATIENT.value).strip().lower()
+        token = create_access_token(
+            subject=user_id,
+            extra_claims={"role": role_value, "email": user.email},
+        )
+        logger.info(f"User logged in: id={user_id}, role={role_value}")
+
+        return TokenResponse(
+            access_token=token,
+            token_type="bearer",
+            user=_user_doc_to_response(user),
+        )
 
 
 async def get_user_by_id(user_id: str) -> Optional[dict]:
-    """Return the raw MongoDB document for *user_id*, or None if not found."""
-    collection = _require_collection()
-    if not ObjectId.is_valid(user_id):
-        return None
-    return await collection.find_one({"_id": ObjectId(user_id)})
+    """Return a safe user dict for *user_id*, or None if not found."""
+    async with open_pg_session() as db:
+        user = await resolve_user_orm(db, user_id)
+        if user is None:
+            return None
+        return user_orm_to_dict(user)

@@ -6,7 +6,13 @@ import Sidebar from '../components/common/Sidebar';
 import Button from '../components/common/Button';
 import { getExercises, getMyPrescriptions } from '../api/client';
 import { useAuth } from '../context/AuthContext';
-import { getExerciseDefinition, isExerciseActive, isSupportedExercise } from '../services/exerciseDefinitions';
+import {
+  buildSessionPayloadFromExercise,
+  getExerciseDefinition,
+  isExerciseActive,
+  isSupportedExercise,
+  resolveExerciseActivation,
+} from '../services/exerciseDefinitions';
 import { isPatientRole, isValidRole } from '../utils/roles';
 
 // Category tab definitions for currently active exercises
@@ -90,23 +96,7 @@ export function mapApiExercise(ex) {
   };
 }
 
-/** Build structured session navigation payload from a catalog exercise card. */
-export function buildSessionPayloadFromExercise(exercise) {
-  if (!exercise) return null;
-  return {
-    exercise_id: exercise.id || exercise.slug,
-    exercise_slug: exercise.slug,
-    exercise_name: exercise.name || exercise.title,
-    prescribed_reps: Number(exercise.default_reps) || 10,
-    prescribed_sets: Number(exercise.default_sets) || 3,
-    target_rom_degrees: exercise.target_angle_max ?? null,
-    target_hold_seconds: exercise.target_hold_seconds ?? null,
-    target_joint: exercise.targetJoint || null,
-    technique_tips: Array.isArray(exercise.technique_tips) ? exercise.technique_tips : [],
-    description: exercise.description || null,
-    is_prescribed: false,
-  };
-}
+export { buildSessionPayloadFromExercise };
 
 const ExerciseListPage = ({ onNavigate }) => {
   const { user, isAuthenticated, verifyingAuth } = useAuth();
@@ -141,11 +131,7 @@ const ExerciseListPage = ({ onNavigate }) => {
         if (cancelled) return;
         if (Array.isArray(data?.exercises)) {
           const activeList = data.exercises
-            .filter(
-              (ex) =>
-                (typeof ex.is_active === 'boolean' ? ex.is_active : isExerciseActive(ex.slug)) &&
-                isSupportedExercise(ex.slug)
-            )
+            .filter((ex) => resolveExerciseActivation(ex.slug, ex).isAvailable)
             .map(mapApiExercise);
           setExercises(activeList);
           setDataSource('api');

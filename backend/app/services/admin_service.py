@@ -1,24 +1,39 @@
-"""Administrator service layer (Step 2).
+"""Administrator service layer (SQLAlchemy 2.x Async PostgreSQL).
 
-All operations query real MongoDB collections via db_manager and never fabricate
-metrics or expose sensitive credential fields.
+All operations query real PostgreSQL tables via open_pg_session and never
+fabricate metrics or expose sensitive credential fields.
 """
 
-from datetime import datetime
-import re
-from typing import Any, Dict, List, Optional
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
+import uuid
 
-from bson import ObjectId
 from fastapi import HTTPException, status
-from pymongo.errors import DuplicateKeyError, PyMongoError
+from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.app.database.collections import Collections
-from backend.app.database.connection import db_manager
+from backend.app.database.pg_helpers import (
+    ensure_aware_utc,
+    escape_like,
+    is_valid_entity_id,
+    open_pg_session,
+    parse_uuid,
+    resolve_orm_by_id,
+    resolve_user_orm,
+)
 from backend.app.models.exercise_assignment import AssignmentStatus
 from backend.app.models.notification import NotificationType
 from backend.app.models.patient import AffectedSide
+from backend.app.models.sql_models import (
+    ExerciseAssignmentORM,
+    ExerciseORM,
+    PatientORM,
+    RehabilitationSessionORM,
+    TherapistORM,
+    UserORM,
+)
 from backend.app.models.user import UserRole, UserStatus
-from backend.app.services import notification_service
 from backend.app.schemas.admin import (
     AdminActivityItem,
     AdminActivityResponse,
@@ -39,6 +54,7 @@ from backend.app.schemas.admin import (
     AdminUserUpdateRequest,
 )
 from backend.app.schemas.auth import UserResponse
+from backend.app.services import notification_service
 from backend.app.services.analytics_service import (
     _doc_created_at,
     _has_valid_measured_accuracy,
@@ -46,6 +62,7 @@ from backend.app.services.analytics_service import (
     _session_peak_angle,
     is_session_incomplete,
     resolve_period_window,
+    session_orm_to_dict,
 )
 from backend.app.services.auth_service import _user_doc_to_response
 from backend.app.services.exercise_service import is_exercise_active
@@ -53,165 +70,182 @@ from backend.app.services.exercise_service import is_exercise_active
 _CLINICIAN_ROLES = [UserRole.PHYSIOTHERAPIST.value, UserRole.THERAPIST.value]
 
 
-def _get_col(name: str):
-    """Retrieve a MongoDB collection or raise HTTP 503 when database is unavailable."""
-    col = db_manager.get_collection(name)
-    if col is None:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Database is currently unavailable. Please check MongoDB connectivity.",
-        )
-    return col
-
-
-def _id_variants(id_str: str) -> List[Any]:
-    variants: List[Any] = [id_str]
-    if ObjectId.is_valid(id_str):
-        variants.append(ObjectId(id_str))
-    return variants
-
-
-async def _build_user_name_map(users_col, raw_ids: List[Any]) -> Dict[str, str]:
-    """Resolve user ObjectIds to safe display names."""
-    oids: List[ObjectId] = []
+async def _build_user_name_map(
+    db: AsyncSession,
+    raw_ids: List[Any],
+) -> Dict[str, str]:
+    """Resolve user UUIDs to safe display names."""
+    uuids: List[uuid.UUID] = []
     for raw in raw_ids:
-        if raw is None:
-            continue
-        if isinstance(raw, ObjectId):
-            oids.append(raw)
-        elif ObjectId.is_valid(str(raw)):
-            oids.append(ObjectId(str(raw)))
+        uid = parse_uuid(raw)
+        if uid is not None:
+            uuids.append(uid)
 
-    if not oids:
+    if not uuids:
         return {}
 
-    unique_oids = list({oid for oid in oids})
-    docs = await users_col.find(
-        {"_id": {"$in": unique_oids}},
-        {"full_name": 1, "name": 1},
-    ).to_list(length=len(unique_oids))
+    unique_uuids = list(dict.fromkeys(uuids))
+    rows = (
+        await db.execute(
+            select(UserORM.id, UserORM.full_name, UserORM.name).where(UserORM.id.in_(unique_uuids))
+        )
+    ).all()
 
     return {
-        str(d["_id"]): (d.get("full_name") or d.get("name") or "User")
-        for d in docs
+        str(uid): (full_name or name or "User")
+        for uid, full_name, name in rows
     }
 
 
-async def _fetch_recent_activity(limit: int = 20) -> List[AdminActivityItem]:
-    """Assemble chronological recent activity from real stored DB records."""
-    users_col = _get_col(Collections.USERS)
-    sessions_col = _get_col(Collections.REHABILITATION_SESSIONS)
-    assignments_col = _get_col(Collections.EXERCISE_ASSIGNMENTS)
+async def _fetch_recent_activity(db: AsyncSession, limit: int = 20) -> List[AdminActivityItem]:
+    """Assemble chronological recent activity from real stored PostgreSQL records."""
+    recent_users = (
+        await db.execute(select(UserORM).order_by(UserORM.created_at.desc()).limit(limit))
+    ).scalars().all()
+    recent_sessions = (
+        await db.execute(
+            select(RehabilitationSessionORM)
+            .order_by(RehabilitationSessionORM.created_at.desc())
+            .limit(limit)
+        )
+    ).scalars().all()
+    recent_assignments = (
+        await db.execute(
+            select(ExerciseAssignmentORM)
+            .order_by(ExerciseAssignmentORM.created_at.desc())
+            .limit(limit)
+        )
+    ).scalars().all()
 
-    recent_users = await users_col.find(
-        {},
-        {"hashed_password": 0},
-    ).sort("created_at", -1).limit(limit).to_list(length=limit)
-
-    recent_sessions = await sessions_col.find({}).sort("created_at", -1).limit(limit).to_list(length=limit)
-    recent_assignments = await assignments_col.find({}).sort("created_at", -1).limit(limit).to_list(length=limit)
-
-    # Resolve patient/therapist names for sessions and assignments
-    lookup_ids: List[Any] = []
-    for s in recent_sessions:
-        lookup_ids.append(s.get("patient_id"))
+    lookup_ids: List[Any] = [s.patient_user_id for s in recent_sessions]
     for a in recent_assignments:
-        lookup_ids.append(a.get("patient_id"))
-        lookup_ids.append(a.get("therapist_id"))
-    name_map = await _build_user_name_map(users_col, lookup_ids)
+        lookup_ids.append(a.patient_user_id)
+        lookup_ids.append(a.therapist_user_id)
+    name_map = await _build_user_name_map(db, lookup_ids)
 
     items: List[AdminActivityItem] = []
 
     for u in recent_users:
-        full_name = u.get("full_name") or u.get("name") or "User"
-        role_val = str(u.get("role", "patient"))
+        full_name = u.full_name or u.name or "User"
+        role_val = str(u.role or "patient")
         items.append(
             AdminActivityItem(
-                id=f"user-{u['_id']}",
+                id=f"user-{u.id}",
                 event_type="user_registered",
                 title=f"Account registered ({role_val})",
-                description=f"{full_name} ({u.get('email', '')})",
+                description=f"{full_name} ({u.email or ''})",
                 actor_name=full_name,
                 role=role_val,
-                timestamp=u.get("created_at"),
+                timestamp=ensure_aware_utc(u.created_at),
             )
         )
 
     for s in recent_sessions:
-        p_name = name_map.get(str(s.get("patient_id")), "Patient")
-        ex_name = s.get("exercise_name") or "Rehabilitation Exercise"
-        reps = s.get("reps_completed", 0)
-        raw_acc = s.get("average_form_accuracy_pct")
+        p_name = name_map.get(str(s.patient_user_id), "Patient")
+        ex_name = s.exercise_name or "Rehabilitation Exercise"
+        reps = int(s.reps_completed or 0)
+        raw_acc = s.average_form_accuracy_pct
         acc_text = f"{round(float(raw_acc), 1)}% form accuracy" if raw_acc is not None else "accuracy unavailable"
         items.append(
             AdminActivityItem(
-                id=f"session-{s['_id']}",
+                id=f"session-{s.id}",
                 event_type="session_logged",
                 title=f"Session completed: {ex_name}",
                 description=f"{p_name} completed {reps} reps ({acc_text})",
                 actor_name=p_name,
                 role="patient",
-                timestamp=s.get("created_at"),
+                timestamp=ensure_aware_utc(s.created_at),
             )
         )
 
     for a in recent_assignments:
-        t_name = name_map.get(str(a.get("therapist_id")), "Clinician")
-        ex_name = a.get("exercise_name") or "Exercise Routine"
+        t_name = name_map.get(str(a.therapist_user_id), "Clinician")
+        ex_name = a.exercise_name or "Exercise Routine"
         items.append(
             AdminActivityItem(
-                id=f"assignment-{a['_id']}",
+                id=f"assignment-{a.id}",
                 event_type="prescription_created",
-                title=f"Prescription {a.get('status', 'active')}: {ex_name}",
-                description=f"Prescribed by {t_name} ({a.get('prescribed_sets', 3)} sets × {a.get('prescribed_reps', 10)} reps)",
+                title=f"Prescription {a.status or 'active'}: {ex_name}",
+                description=f"Prescribed by {t_name} ({a.prescribed_sets or 3} sets × {a.prescribed_reps or 10} reps)",
                 actor_name=t_name,
                 role="physiotherapist",
-                timestamp=a.get("created_at"),
+                timestamp=ensure_aware_utc(a.created_at),
             )
         )
 
-    items.sort(key=lambda item: item.timestamp or datetime.min, reverse=True)
+    min_dt = datetime.min.replace(tzinfo=timezone.utc)
+    items.sort(key=lambda item: ensure_aware_utc(item.timestamp) or min_dt, reverse=True)
     return items[:limit]
 
 
 async def get_clinic_overview() -> AdminOverviewResponse:
-    """Compute real clinic-wide metrics and recent activity from MongoDB."""
-    users_col = _get_col(Collections.USERS)
-    patients_col = _get_col(Collections.PATIENTS)
-    sessions_col = _get_col(Collections.REHABILITATION_SESSIONS)
-    assignments_col = _get_col(Collections.EXERCISE_ASSIGNMENTS)
+    """Compute real clinic-wide metrics and recent activity from PostgreSQL."""
+    async with open_pg_session() as db:
+        total_users = int((await db.execute(select(func.count(UserORM.id)))).scalar_one() or 0)
+        active_users = int(
+            (await db.execute(select(func.count(UserORM.id)).where(UserORM.is_active.is_(True)))).scalar_one()
+            or 0
+        )
+        total_patients = int(
+            (
+                await db.execute(
+                    select(func.count(UserORM.id)).where(UserORM.role == UserRole.PATIENT.value)
+                )
+            ).scalar_one()
+            or 0
+        )
+        total_physiotherapists = int(
+            (
+                await db.execute(
+                    select(func.count(UserORM.id)).where(UserORM.role.in_(_CLINICIAN_ROLES))
+                )
+            ).scalar_one()
+            or 0
+        )
+        total_sessions = int(
+            (await db.execute(select(func.count(RehabilitationSessionORM.id)))).scalar_one() or 0
+        )
+        active_prescriptions = int(
+            (
+                await db.execute(
+                    select(func.count(ExerciseAssignmentORM.id)).where(
+                        ExerciseAssignmentORM.status == AssignmentStatus.ACTIVE.value
+                    )
+                )
+            ).scalar_one()
+            or 0
+        )
+        assigned_profiles_count = int(
+            (
+                await db.execute(
+                    select(func.count(PatientORM.id)).where(
+                        PatientORM.assigned_therapist_user_id.is_not(None)
+                    )
+                )
+            ).scalar_one()
+            or 0
+        )
+        unassigned_patients = max(0, total_patients - assigned_profiles_count)
+        recent_activity = await _fetch_recent_activity(db, limit=8)
 
-    total_users = await users_col.count_documents({})
-    active_users = await users_col.count_documents({"is_active": True})
-    total_patients = await users_col.count_documents({"role": UserRole.PATIENT.value})
-    total_physiotherapists = await users_col.count_documents({"role": {"$in": _CLINICIAN_ROLES}})
-    total_sessions = await sessions_col.count_documents({})
-    active_prescriptions = await assignments_col.count_documents({"status": AssignmentStatus.ACTIVE.value})
-
-    assigned_profiles_count = await patients_col.count_documents(
-        {"assigned_therapist_id": {"$nin": [None, ""]}}
-    )
-    unassigned_patients = max(0, total_patients - assigned_profiles_count)
-
-    recent_activity = await _fetch_recent_activity(limit=8)
-
-    return AdminOverviewResponse(
-        total_users=total_users,
-        active_users=active_users,
-        total_patients=total_patients,
-        unassigned_patients=unassigned_patients,
-        total_physiotherapists=total_physiotherapists,
-        total_sessions=total_sessions,
-        active_prescriptions=active_prescriptions,
-        recent_activity=recent_activity,
-    )
+        return AdminOverviewResponse(
+            total_users=total_users,
+            active_users=active_users,
+            total_patients=total_patients,
+            unassigned_patients=unassigned_patients,
+            total_physiotherapists=total_physiotherapists,
+            total_sessions=total_sessions,
+            active_prescriptions=active_prescriptions,
+            recent_activity=recent_activity,
+        )
 
 
 async def get_clinic_activity(limit: int = 20) -> AdminActivityResponse:
     """Return recent clinic activity derived from real stored records."""
     safe_limit = max(1, min(100, limit))
-    activities = await _fetch_recent_activity(limit=safe_limit)
-    return AdminActivityResponse(activities=activities, total=len(activities))
+    async with open_pg_session() as db:
+        activities = await _fetch_recent_activity(db, limit=safe_limit)
+        return AdminActivityResponse(activities=activities, total=len(activities))
 
 
 async def list_users(
@@ -222,652 +256,52 @@ async def list_users(
     search: Optional[str] = None,
 ) -> AdminUserListResponse:
     """List user accounts with pagination and safe filtering (never returns password hashes)."""
-    users_col = _get_col(Collections.USERS)
-
     page = max(1, page)
     page_size = max(1, min(100, page_size))
-    skip = (page - 1) * page_size
-
-    query: Dict[str, Any] = {}
-    if role is not None:
-        query["role"] = role.value
-    if is_active is not None:
-        query["is_active"] = is_active
-    if search and search.strip():
-        pattern = re.escape(search.strip())
-        query["$or"] = [
-            {"full_name": {"$regex": pattern, "$options": "i"}},
-            {"name": {"$regex": pattern, "$options": "i"}},
-            {"email": {"$regex": pattern, "$options": "i"}},
-        ]
-
-    total = await users_col.count_documents(query)
-    docs = (
-        await users_col.find(query, {"hashed_password": 0})
-        .sort("created_at", -1)
-        .skip(skip)
-        .limit(page_size)
-        .to_list(length=page_size)
-    )
-
-    return AdminUserListResponse(
-        users=[_user_doc_to_response(doc) for doc in docs],
-        total=total,
-        page=page,
-        page_size=page_size,
-    )
-
-
-async def update_user_account(
-    user_id: str,
-    payload: AdminUserUpdateRequest,
-    acting_admin_id: str,
-) -> UserResponse:
-    """Safely update permitted user details and account status without privilege escalation."""
-    if not ObjectId.is_valid(user_id):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid user ID format.",
-        )
-
-    users_col = _get_col(Collections.USERS)
-    target_doc = await users_col.find_one({"_id": ObjectId(user_id)}, {"hashed_password": 0})
-    if target_doc is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"User '{user_id}' not found.",
-        )
-
-    # Prevent an admin from deactivating their own account
-    if str(target_doc["_id"]) == acting_admin_id:
-        if payload.is_active is False or payload.status == UserStatus.INACTIVE:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Administrators cannot deactivate their own active account.",
-            )
-
-    if payload.is_active is not None and payload.status is not None:
-        if payload.is_active and payload.status == UserStatus.INACTIVE:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Conflicting account status: is_active cannot be true when status is inactive.",
-            )
-        if not payload.is_active and payload.status == UserStatus.ACTIVE:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Conflicting account status: is_active cannot be false when status is active.",
-            )
-
-    update_fields: Dict[str, Any] = {"updated_at": datetime.utcnow()}
-    if payload.full_name is not None:
-        update_fields["full_name"] = payload.full_name
-        update_fields["name"] = payload.full_name
-
-    if payload.is_active is not None:
-        update_fields["is_active"] = payload.is_active
-        if payload.status is None:
-            update_fields["status"] = (
-                UserStatus.ACTIVE.value if payload.is_active else UserStatus.INACTIVE.value
-            )
-
-    if payload.status is not None:
-        update_fields["status"] = payload.status.value
-        if payload.is_active is None:
-            update_fields["is_active"] = payload.status == UserStatus.ACTIVE
-
-    if len(update_fields) == 1:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No permitted fields provided for update.",
-        )
-
-    await users_col.update_one({"_id": ObjectId(user_id)}, {"$set": update_fields})
-    updated_doc = await users_col.find_one({"_id": ObjectId(user_id)}, {"hashed_password": 0})
-    return _user_doc_to_response(updated_doc)
-
-
-def _format_patient_item(
-    user_doc: Dict[str, Any],
-    patient_doc: Optional[Dict[str, Any]],
-    therapist_name: Optional[str],
-    sessions_count: int = 0,
-    active_assignments_count: int = 0,
-) -> AdminPatientItem:
-    full_name = user_doc.get("full_name") or user_doc.get("name") or "Patient"
-    assigned_raw = patient_doc.get("assigned_therapist_id") if patient_doc else None
-    assigned_str = str(assigned_raw) if assigned_raw else None
-    profile_id = str(patient_doc["_id"]) if patient_doc and patient_doc.get("_id") else None
-
-    return AdminPatientItem(
-        id=profile_id or str(user_doc["_id"]),
-        user_id=str(user_doc["_id"]),
-        patient_profile_id=profile_id,
-        full_name=full_name,
-        email=user_doc.get("email", ""),
-        is_active=bool(user_doc.get("is_active", True)),
-        status=str(user_doc.get("status", UserStatus.ACTIVE.value)),
-        injury_condition=patient_doc.get("injury_condition") if patient_doc else None,
-        affected_side=str(patient_doc.get("affected_side")) if patient_doc and patient_doc.get("affected_side") else None,
-        protocol_stage=patient_doc.get("protocol_stage") if patient_doc else None,
-        assigned_therapist_id=assigned_str,
-        assigned_therapist_name=therapist_name if assigned_str else None,
-        sessions_count=sessions_count,
-        active_assignments_count=active_assignments_count,
-        created_at=user_doc.get("created_at"),
-    )
-
-
-async def list_patients(search: Optional[str] = None) -> AdminPatientListResponse:
-    """List all patient accounts joined with their clinical profile and assigned clinician."""
-    users_col = _get_col(Collections.USERS)
-    patients_col = _get_col(Collections.PATIENTS)
-    therapists_col = _get_col(Collections.THERAPISTS)
-    sessions_col = _get_col(Collections.REHABILITATION_SESSIONS)
-    assignments_col = _get_col(Collections.EXERCISE_ASSIGNMENTS)
-
-    user_query: Dict[str, Any] = {"role": UserRole.PATIENT.value}
-    if search and search.strip():
-        pattern = re.escape(search.strip())
-        user_query["$or"] = [
-            {"full_name": {"$regex": pattern, "$options": "i"}},
-            {"name": {"$regex": pattern, "$options": "i"}},
-            {"email": {"$regex": pattern, "$options": "i"}},
-        ]
-
-    patient_users = await users_col.find(user_query, {"hashed_password": 0}).sort("created_at", -1).to_list(length=200)
-    all_profiles = await patients_col.find({}).to_list(length=500)
-    profile_by_user: Dict[str, Dict[str, Any]] = {
-        str(p.get("user_id")): p for p in all_profiles if p.get("user_id") is not None
-    }
-
-    # Map both clinician users._id and therapists._id to clinician display names
-    clinician_users = await users_col.find(
-        {"role": {"$in": _CLINICIAN_ROLES}},
-        {"full_name": 1, "name": 1},
-    ).to_list(length=200)
-    therapist_name_by_id: Dict[str, str] = {
-        str(c["_id"]): (c.get("full_name") or c.get("name") or "Physiotherapist")
-        for c in clinician_users
-    }
-    therapist_profiles = await therapists_col.find({}).to_list(length=200)
-    for tp in therapist_profiles:
-        uid = str(tp.get("user_id", ""))
-        if uid in therapist_name_by_id:
-            therapist_name_by_id[str(tp["_id"])] = therapist_name_by_id[uid]
-
-    items: List[AdminPatientItem] = []
-    for u in patient_users:
-        uid_str = str(u["_id"])
-        p_doc = profile_by_user.get(uid_str)
-        id_list = _id_variants(uid_str)
-        if p_doc and p_doc.get("_id"):
-            id_list.extend(_id_variants(str(p_doc["_id"])))
-
-        sessions_count = await sessions_col.count_documents({"patient_id": {"$in": id_list}})
-        active_assignments = await assignments_col.count_documents(
-            {"patient_id": {"$in": id_list}, "status": AssignmentStatus.ACTIVE.value}
-        )
-
-        assigned_tid = str(p_doc.get("assigned_therapist_id")) if p_doc and p_doc.get("assigned_therapist_id") else None
-        t_name = therapist_name_by_id.get(assigned_tid) if assigned_tid else None
-        items.append(_format_patient_item(u, p_doc, t_name, sessions_count, active_assignments))
-
-    return AdminPatientListResponse(patients=items, total=len(items))
-
-
-async def list_therapists(search: Optional[str] = None) -> AdminTherapistListResponse:
-    """List all physiotherapist/therapist accounts with profile details and patient counts."""
-    users_col = _get_col(Collections.USERS)
-    therapists_col = _get_col(Collections.THERAPISTS)
-    patients_col = _get_col(Collections.PATIENTS)
-
-    query: Dict[str, Any] = {"role": {"$in": _CLINICIAN_ROLES}}
-    if search and search.strip():
-        pattern = re.escape(search.strip())
-        query["$or"] = [
-            {"full_name": {"$regex": pattern, "$options": "i"}},
-            {"name": {"$regex": pattern, "$options": "i"}},
-            {"email": {"$regex": pattern, "$options": "i"}},
-        ]
-
-    clinicians = await users_col.find(query, {"hashed_password": 0}).sort("created_at", -1).to_list(length=200)
-    therapist_profiles = await therapists_col.find({}).to_list(length=200)
-    profile_by_user: Dict[str, Dict[str, Any]] = {
-        str(tp.get("user_id")): tp for tp in therapist_profiles if tp.get("user_id") is not None
-    }
-
-    items: List[AdminTherapistItem] = []
-    for c in clinicians:
-        uid_str = str(c["_id"])
-        t_doc = profile_by_user.get(uid_str)
-
-        t_id_variants: List[Any] = _id_variants(uid_str)
-        if t_doc and t_doc.get("_id"):
-            t_id_variants.extend(_id_variants(str(t_doc["_id"])))
-
-        assigned_count = await patients_col.count_documents(
-            {"assigned_therapist_id": {"$in": t_id_variants}}
-        )
-
-        items.append(
-            AdminTherapistItem(
-                id=uid_str,
-                user_id=uid_str,
-                therapist_profile_id=str(t_doc["_id"]) if t_doc and t_doc.get("_id") else None,
-                full_name=c.get("full_name") or c.get("name") or "Physiotherapist",
-                email=c.get("email", ""),
-                role=UserRole(str(c.get("role", UserRole.PHYSIOTHERAPIST.value)).lower()),
-                is_active=bool(c.get("is_active", True)),
-                status=str(c.get("status", UserStatus.ACTIVE.value)),
-                license_number=t_doc.get("license_number") if t_doc else None,
-                specialty=t_doc.get("specialty") if t_doc else None,
-                clinic_organization=t_doc.get("clinic_organization") if t_doc else None,
-                is_accepting_patients=bool(t_doc.get("is_accepting_patients", True)) if t_doc else True,
-                assigned_patients_count=assigned_count,
-                created_at=c.get("created_at"),
-            )
-        )
-
-    return AdminTherapistListResponse(therapists=items, total=len(items))
-
-
-async def assign_patient_to_therapist(
-    patient_id: str,
-    payload: AdminAssignPatientRequest,
-) -> AdminPatientItem:
-    """Assign a patient to a valid active physiotherapist/therapist."""
-    users_col = _get_col(Collections.USERS)
-    patients_col = _get_col(Collections.PATIENTS)
-    therapists_col = _get_col(Collections.THERAPISTS)
-    sessions_col = _get_col(Collections.REHABILITATION_SESSIONS)
-    assignments_col = _get_col(Collections.EXERCISE_ASSIGNMENTS)
-
-    # 1. Resolve patient record (supports either patients._id or users._id)
-    if not ObjectId.is_valid(patient_id):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid patient ID format.",
-        )
-
-    try:
-        p_oid = ObjectId(patient_id)
-        patient_doc = await patients_col.find_one(
-            {"$or": [{"_id": p_oid}, {"user_id": p_oid}, {"user_id": patient_id}]}
-        )
-
-        patient_user_id = patient_doc.get("user_id") if patient_doc else p_oid
-        if isinstance(patient_user_id, str) and ObjectId.is_valid(patient_user_id):
-            patient_user_id = ObjectId(patient_user_id)
-
-        patient_user = await users_col.find_one({"_id": patient_user_id}, {"hashed_password": 0})
-        if patient_user is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Patient '{patient_id}' not found.",
-            )
-
-        if str(patient_user.get("role", "")).lower() != UserRole.PATIENT.value:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Target account does not have the 'patient' role.",
-            )
-
-        if not patient_user.get("is_active", True) or str(patient_user.get("status", "active")).lower() == "inactive":
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Cannot assign an inactive patient account.",
-            )
-
-        # 2. Resolve and validate target physiotherapist/therapist
-        t_input = payload.therapist_user_id.strip()
-        if not ObjectId.is_valid(t_input):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Invalid therapist ID format.",
-            )
-
-        t_oid = ObjectId(t_input)
-        therapist_user = await users_col.find_one({"_id": t_oid}, {"hashed_password": 0})
-        if therapist_user is None:
-            # Also allow passing therapists._id
-            t_profile = await therapists_col.find_one({"_id": t_oid})
-            if t_profile and t_profile.get("user_id"):
-                raw_tu_id = str(t_profile["user_id"])
-                if ObjectId.is_valid(raw_tu_id):
-                    therapist_user = await users_col.find_one(
-                        {"_id": ObjectId(raw_tu_id)},
-                        {"hashed_password": 0},
-                    )
-
-        if therapist_user is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Physiotherapist '{t_input}' not found.",
-            )
-
-        therapist_role = str(therapist_user.get("role", "")).lower()
-        if therapist_role not in _CLINICIAN_ROLES:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Target clinician must have a 'physiotherapist' or 'therapist' role.",
-            )
-
-        if not therapist_user.get("is_active", True) or str(therapist_user.get("status", "active")).lower() == "inactive":
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Cannot assign patients to an inactive physiotherapist account.",
-            )
-
-        # 3. Persist assignment on patients profile (create profile if patient registered without one)
-        now = datetime.utcnow()
-        set_fields: Dict[str, Any] = {
-            "assigned_therapist_id": therapist_user["_id"],
-            "updated_at": now,
-        }
-        if payload.injury_condition and payload.injury_condition.strip():
-            set_fields["injury_condition"] = payload.injury_condition.strip()
-        if payload.protocol_stage and payload.protocol_stage.strip():
-            set_fields["protocol_stage"] = payload.protocol_stage.strip()
-
-        if patient_doc:
-            await patients_col.update_one({"_id": patient_doc["_id"]}, {"$set": set_fields})
-            updated_patient_doc = await patients_col.find_one({"_id": patient_doc["_id"]})
-        else:
-            new_profile = {
-                "_id": ObjectId(),
-                "user_id": patient_user["_id"],
-                "assigned_therapist_id": therapist_user["_id"],
-                "injury_condition": (payload.injury_condition or "General Rehabilitation").strip(),
-                "affected_side": AffectedSide.RIGHT.value,
-                "protocol_stage": (payload.protocol_stage or "Phase 1 Protocol").strip(),
-                "baseline_rom_degrees": 90.0,
-                "target_rom_degrees": 135.0,
-                "medical_notes": None,
-                "created_at": now,
-                "updated_at": now,
-            }
-            try:
-                await patients_col.insert_one(new_profile)
-                updated_patient_doc = new_profile
-            except DuplicateKeyError:
-                existing_profile = await patients_col.find_one(
-                    {"$or": [{"user_id": patient_user["_id"]}, {"user_id": str(patient_user["_id"])}]}
-                )
-                if existing_profile is None:
-                    raise HTTPException(
-                        status_code=status.HTTP_409_CONFLICT,
-                        detail="Conflicting patient profile record detected while saving assignment.",
-                    )
-                await patients_col.update_one({"_id": existing_profile["_id"]}, {"$set": set_fields})
-                updated_patient_doc = await patients_col.find_one({"_id": existing_profile["_id"]})
-
-        id_list = _id_variants(str(patient_user["_id"]))
-        if updated_patient_doc and updated_patient_doc.get("_id"):
-            id_list.extend(_id_variants(str(updated_patient_doc["_id"])))
-        sessions_count = await sessions_col.count_documents({"patient_id": {"$in": id_list}})
-        active_assignments = await assignments_col.count_documents(
-            {"patient_id": {"$in": id_list}, "status": AssignmentStatus.ACTIVE.value}
-        )
-
-        t_name = therapist_user.get("full_name") or therapist_user.get("name") or "Physiotherapist"
-        p_name = patient_user.get("full_name") or patient_user.get("name") or "Patient"
-
-        try:
-            if db_manager.get_collection(Collections.NOTIFICATIONS) is not None:
-                stamp_key = now.isoformat()
-                await notification_service.create_notification(
-                    recipient_user_id=str(patient_user["_id"]),
-                    notification_type=NotificationType.PATIENT_ASSIGNED,
-                    title=f"Physiotherapist Assigned — {t_name}",
-                    message=f"You have been assigned to {t_name} for your rehabilitation care.",
-                    action_url="#patient-dashboard",
-                    event_key=f"care-team:{patient_user['_id']}:{therapist_user['_id']}:patient:{stamp_key}",
-                )
-                await notification_service.create_notification(
-                    recipient_user_id=str(therapist_user["_id"]),
-                    notification_type=NotificationType.PATIENT_ASSIGNED,
-                    title=f"New Patient Assigned — {p_name}",
-                    message=f"{p_name} has been added to your physiotherapy caseload.",
-                    action_url="#physio-dashboard",
-                    event_key=f"care-team:{patient_user['_id']}:{therapist_user['_id']}:therapist:{stamp_key}",
-                )
-        except Exception:
-            pass
-
-        return _format_patient_item(
-            patient_user,
-            updated_patient_doc,
-            t_name,
-            sessions_count=sessions_count,
-            active_assignments_count=active_assignments,
-        )
-    except HTTPException:
-        raise
-    except PyMongoError:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Database error while saving patient assignment. Please try again.",
-        )
-
-
-async def get_clinic_analytics(period: str = "weekly") -> AdminAnalyticsResponse:
-    """Compute clinic-wide analytics across patients, physiotherapists, exercises, and sessions."""
-    period_key, date_range_label, cutoff, _ = resolve_period_window(
-        "weekly" if not period or period == "all" else period
-    )
-
-    users_col = _get_col(Collections.USERS)
-    patients_col = _get_col(Collections.PATIENTS)
-    therapists_col = _get_col(Collections.THERAPISTS)
-    exercises_col = _get_col(Collections.EXERCISES)
-    sessions_col = _get_col(Collections.REHABILITATION_SESSIONS)
-    assignments_col = _get_col(Collections.EXERCISE_ASSIGNMENTS)
-
-    try:
-        total_users = await users_col.count_documents({})
-        active_users = await users_col.count_documents({"is_active": True})
-        total_patients = await users_col.count_documents({"role": UserRole.PATIENT.value})
-        unassigned_patients = await patients_col.count_documents(
-            {"$or": [{"assigned_therapist_id": None}, {"assigned_therapist_id": {"$exists": False}}]}
-        )
-
-        therapist_users = await users_col.find(
-            {"role": {"$in": _CLINICIAN_ROLES}},
-            {"hashed_password": 0},
-        ).to_list(length=200)
-        therapist_profiles = await therapists_col.find({}).to_list(length=200)
-        t_profile_by_uid = {str(t.get("user_id")): t for t in therapist_profiles}
-
-        patient_profiles = await patients_col.find({}).to_list(length=500)
-        exercises = await exercises_col.find({}).to_list(length=100)
-        active_assignments = await assignments_col.find(
-            {"status": AssignmentStatus.ACTIVE.value}
-        ).to_list(length=500)
-
-        session_query: Dict[str, Any] = {}
-        if cutoff is not None:
-            session_query["created_at"] = {"$gte": cutoff}
-        period_sessions = await sessions_col.find(session_query).sort("created_at", -1).to_list(length=1000)
-
-        # In case some test mocks return unfiltered lists without implementing $gte
-        if cutoff is not None:
-            period_sessions = [
-                s for s in period_sessions
-                if (_doc_created_at(s) is None or _doc_created_at(s) >= cutoff)
-            ]
-
-        active_patient_ids_in_period = {str(s.get("patient_id")) for s in period_sessions if s.get("patient_id")}
-
-        # Map patient identifiers -> assigned_therapist_id string
-        therapist_for_patient_id: Dict[str, str] = {}
-        patients_count_by_therapist: Dict[str, int] = {}
-        for p in patient_profiles:
-            t_raw = p.get("assigned_therapist_id")
-            if t_raw:
-                t_key = str(t_raw)
-                patients_count_by_therapist[t_key] = patients_count_by_therapist.get(t_key, 0) + 1
-                if p.get("_id"):
-                    therapist_for_patient_id[str(p["_id"])] = t_key
-                if p.get("user_id"):
-                    therapist_for_patient_id[str(p["user_id"])] = t_key
-
-        sessions_by_therapist: Dict[str, int] = {}
-        for s in period_sessions:
-            t_key = therapist_for_patient_id.get(str(s.get("patient_id")))
-            if t_key:
-                sessions_by_therapist[t_key] = sessions_by_therapist.get(t_key, 0) + 1
-
-        prescriptions_by_therapist: Dict[str, int] = {}
-        prescriptions_by_ex: Dict[str, int] = {}
-        for a in active_assignments:
-            t_raw = str(a.get("therapist_id") or "")
-            if t_raw:
-                prescriptions_by_therapist[t_raw] = prescriptions_by_therapist.get(t_raw, 0) + 1
-            ex_key = str(a.get("exercise_slug") or a.get("exercise_name") or "")
-            if ex_key:
-                prescriptions_by_ex[ex_key] = prescriptions_by_ex.get(ex_key, 0) + 1
-
-        therapist_activity: List[AdminTherapistActivityItem] = []
-        active_therapists_in_period = 0
-        for tu in therapist_users:
-            uid_str = str(tu["_id"])
-            prof = t_profile_by_uid.get(uid_str)
-            pid_str = str(prof["_id"]) if prof and prof.get("_id") else None
-
-            caseload = patients_count_by_therapist.get(uid_str, 0) + (
-                patients_count_by_therapist.get(pid_str, 0) if pid_str else 0
-            )
-            rx_cnt = prescriptions_by_therapist.get(uid_str, 0) + (
-                prescriptions_by_therapist.get(pid_str, 0) if pid_str else 0
-            )
-            sess_cnt = sessions_by_therapist.get(uid_str, 0) + (
-                sessions_by_therapist.get(pid_str, 0) if pid_str else 0
-            )
-            if sess_cnt > 0 or rx_cnt > 0:
-                active_therapists_in_period += 1
-
-            therapist_activity.append(
-                AdminTherapistActivityItem(
-                    therapist_user_id=uid_str,
-                    full_name=tu.get("full_name") or tu.get("name") or "Physiotherapist",
-                    email=tu.get("email", ""),
-                    role=tu.get("role", UserRole.PHYSIOTHERAPIST.value),
-                    is_active=bool(tu.get("is_active", True)),
-                    assigned_patients_count=caseload,
-                    active_prescriptions_count=rx_cnt,
-                    sessions_in_period=sess_cnt,
+    offset = (page - 1) * page_size
+
+    async with open_pg_session() as db:
+        conditions = []
+        if role is not None:
+            conditions.append(UserORM.role == role.value)
+        if is_active is not None:
+            conditions.append(UserORM.is_active.is_(is_active))
+        if search and search.strip():
+            term = escape_like(search.strip())
+            pattern = f"%{term}%"
+            conditions.append(
+                or_(
+                    UserORM.full_name.ilike(pattern, escape="\\"),
+                    UserORM.name.ilike(pattern, escape="\\"),
+                    UserORM.email.ilike(pattern, escape="\\"),
                 )
             )
 
-        # Aggregate exercise usage (catalog exercises + any sessions matching names/slugs)
-        ex_catalog_by_slug: Dict[str, dict] = {
-            str(e.get("slug")): e for e in exercises if e.get("slug")
-        }
-        usage_groups: Dict[str, Dict[str, Any]] = {}
-        for slug, ex_doc in ex_catalog_by_slug.items():
-            usage_groups[slug] = {
-                "name": ex_doc.get("name", slug),
-                "slug": slug,
-                "is_active": is_exercise_active(ex_doc, slug),
-                "docs": [],
-            }
-
-        for s in period_sessions:
-            slug = str(s.get("exercise_slug") or "")
-            name = s.get("exercise_name") or slug or "Unknown Exercise"
-            key = slug if slug in usage_groups else (slug or name)
-            if key not in usage_groups:
-                usage_groups[key] = {
-                    "name": name,
-                    "slug": slug or None,
-                    "is_active": is_exercise_active(None, slug) if slug else True,
-                    "docs": [],
-                }
-            usage_groups[key]["docs"].append(s)
-
-        exercise_usage: List[AdminExerciseUsageItem] = []
-        for grp in usage_groups.values():
-            docs = grp["docs"]
-            slug = grp["slug"]
-            inc_cnt = sum(1 for d in docs if is_session_incomplete(d))
-            comp_cnt = len(docs) - inc_cnt
-            accs = [
-                float(d["average_form_accuracy_pct"])
-                for d in docs
-                if _has_valid_measured_accuracy(d)
-            ]
-            angs = [
-                ang
-                for d in docs
-                if _has_valid_measured_angle(d) and (ang := _session_peak_angle(d)) is not None
-            ]
-            rx_count = prescriptions_by_ex.get(str(slug or ""), 0) or prescriptions_by_ex.get(grp["name"], 0)
-            exercise_usage.append(
-                AdminExerciseUsageItem(
-                    exercise_name=grp["name"],
-                    exercise_slug=slug,
-                    is_active=grp["is_active"],
-                    completed_sessions=comp_cnt,
-                    incomplete_sessions=inc_cnt,
-                    total_reps=sum(int(d.get("reps_completed", 0) or 0) for d in docs),
-                    total_sets=sum(int(d.get("sets_completed", 0) or 0) for d in docs),
-                    total_duration_seconds=sum(int(d.get("duration_seconds", 0) or 0) for d in docs),
-                    measured_form_accuracy_pct=round(sum(accs) / len(accs), 1) if accs else None,
-                    peak_angle_degrees=round(max(angs), 1) if angs else None,
-                    active_prescriptions_count=rx_count,
-                )
+        total = int(
+            (await db.execute(select(func.count(UserORM.id)).where(*conditions))).scalar_one() or 0
+        )
+        rows = (
+            await db.execute(
+                select(UserORM)
+                .where(*conditions)
+                .order_by(UserORM.created_at.desc())
+                .offset(offset)
+                .limit(page_size)
             )
-        exercise_usage.sort(key=lambda item: (item.is_active, item.completed_sessions + item.incomplete_sessions), reverse=True)
+        ).scalars().all()
 
-        total_incomplete = sum(1 for d in period_sessions if is_session_incomplete(d))
-        total_completed = len(period_sessions) - total_incomplete
-        all_accs = [
-            float(d["average_form_accuracy_pct"])
-            for d in period_sessions
-            if _has_valid_measured_accuracy(d)
-        ]
-        all_angs = [
-            ang
-            for d in period_sessions
-            if _has_valid_measured_angle(d) and (ang := _session_peak_angle(d)) is not None
-        ]
-
-        notices: List[str] = []
-        if len(period_sessions) == 0:
-            notices.append(f"No clinic sessions recorded in {date_range_label.lower()}.")
-        elif len(all_accs) == 0:
-            notices.append("Movement quality scores were not recorded in sessions for this period (marked Unavailable).")
-
-        return AdminAnalyticsResponse(
-            period=period_key,
-            date_range_label=date_range_label,
-            total_users=total_users,
-            active_users=active_users,
-            total_patients=total_patients,
-            active_patients_in_period=len(active_patient_ids_in_period),
-            unassigned_patients=unassigned_patients,
-            total_physiotherapists=len(therapist_users),
-            active_physiotherapists_in_period=active_therapists_in_period,
-            completed_sessions_count=total_completed,
-            incomplete_sessions_count=total_incomplete,
-            total_reps_completed=sum(int(d.get("reps_completed", 0) or 0) for d in period_sessions),
-            total_sets_completed=sum(int(d.get("sets_completed", 0) or 0) for d in period_sessions),
-            total_duration_seconds=sum(int(d.get("duration_seconds", 0) or 0) for d in period_sessions),
-            active_prescriptions_count=len(active_assignments),
-            measured_form_accuracy_pct=round(sum(all_accs) / len(all_accs), 1) if all_accs else None,
-            peak_angle_degrees=round(max(all_angs), 1) if all_angs else None,
-            exercise_usage=exercise_usage,
-            therapist_activity=therapist_activity,
-            unavailable_notices=notices,
-        )
-    except PyMongoError:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Database error while loading clinic analytics.",
+        return AdminUserListResponse(
+            users=[_user_doc_to_response(u) for u in rows],
+            total=total,
+            page=page,
+            page_size=page_size,
         )
 
 
-def _resolve_status_fields(is_active: Optional[bool], user_status: Optional[UserStatus]) -> Dict[str, Any]:
+def _resolve_status_fields(
+    is_active: Optional[bool],
+    user_status: Optional[UserStatus],
+) -> Dict[str, Any]:
     """Validate and resolve consistent is_active/status update pairs."""
     if is_active is not None and user_status is not None:
         if is_active and user_status == UserStatus.INACTIVE:
@@ -893,109 +327,722 @@ def _resolve_status_fields(is_active: Optional[bool], user_status: Optional[User
     return fields
 
 
-async def update_patient_account(
-    patient_id: str,
-    payload: AdminPatientUpdateRequest,
+async def update_user_account(
+    user_id: str,
+    payload: AdminUserUpdateRequest,
+    acting_admin_id: str,
+) -> UserResponse:
+    """Safely update permitted user details and account status without privilege escalation."""
+    if not is_valid_entity_id(user_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid user ID format.",
+        )
+
+    async with open_pg_session() as db:
+        target = await resolve_user_orm(db, user_id)
+        if target is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"User '{user_id}' not found.",
+            )
+
+        if str(target.id) == acting_admin_id:
+            if payload.is_active is False or payload.status == UserStatus.INACTIVE:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Administrators cannot deactivate their own active account.",
+                )
+
+        status_updates = _resolve_status_fields(payload.is_active, payload.status)
+        changed = False
+        if payload.full_name is not None:
+            target.full_name = payload.full_name
+            target.name = payload.full_name
+            changed = True
+        if status_updates:
+            if "is_active" in status_updates:
+                target.is_active = status_updates["is_active"]
+            if "status" in status_updates:
+                target.status = status_updates["status"]
+            changed = True
+
+        if not changed:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No permitted fields provided for update.",
+            )
+
+        target.updated_at = datetime.now(timezone.utc)
+        await db.flush()
+        await db.refresh(target)
+        return _user_doc_to_response(target)
+
+
+def _format_patient_item(
+    user_row: UserORM,
+    patient_row: Optional[PatientORM],
+    therapist_name: Optional[str],
+    sessions_count: int = 0,
+    active_assignments_count: int = 0,
 ) -> AdminPatientItem:
-    """Safely update permitted patient user/profile details without privilege changes."""
-    if not ObjectId.is_valid(patient_id):
+    full_name = user_row.full_name or user_row.name or "Patient"
+    assigned_raw = patient_row.assigned_therapist_user_id if patient_row else None
+    assigned_str = str(assigned_raw) if assigned_raw else None
+    profile_id = str(patient_row.id) if patient_row else None
+
+    return AdminPatientItem(
+        id=profile_id or str(user_row.id),
+        user_id=str(user_row.id),
+        patient_profile_id=profile_id,
+        full_name=full_name,
+        email=user_row.email or "",
+        is_active=bool(user_row.is_active),
+        status=str(user_row.status or UserStatus.ACTIVE.value),
+        injury_condition=patient_row.injury_condition if patient_row else None,
+        affected_side=str(patient_row.affected_side) if patient_row and patient_row.affected_side else None,
+        protocol_stage=patient_row.protocol_stage if patient_row else None,
+        assigned_therapist_id=assigned_str,
+        assigned_therapist_name=therapist_name if assigned_str else None,
+        sessions_count=sessions_count,
+        active_assignments_count=active_assignments_count,
+        created_at=ensure_aware_utc(user_row.created_at),
+    )
+
+
+async def list_patients(search: Optional[str] = None) -> AdminPatientListResponse:
+    """List all patient accounts joined with their clinical profile and assigned clinician."""
+    async with open_pg_session() as db:
+        conditions = [UserORM.role == UserRole.PATIENT.value]
+        if search and search.strip():
+            term = escape_like(search.strip())
+            pattern = f"%{term}%"
+            conditions.append(
+                or_(
+                    UserORM.full_name.ilike(pattern, escape="\\"),
+                    UserORM.name.ilike(pattern, escape="\\"),
+                    UserORM.email.ilike(pattern, escape="\\"),
+                )
+            )
+
+        patient_users = (
+            await db.execute(
+                select(UserORM).where(*conditions).order_by(UserORM.created_at.desc()).limit(200)
+            )
+        ).scalars().all()
+
+        all_profiles = (await db.execute(select(PatientORM).limit(500))).scalars().all()
+        profile_by_user: Dict[uuid.UUID, PatientORM] = {p.user_id: p for p in all_profiles}
+
+        clinicians = (
+            await db.execute(select(UserORM).where(UserORM.role.in_(_CLINICIAN_ROLES)).limit(200))
+        ).scalars().all()
+        therapist_name_by_uid: Dict[uuid.UUID, str] = {
+            c.id: (c.full_name or c.name or "Physiotherapist") for c in clinicians
+        }
+
+        items: List[AdminPatientItem] = []
+        for u in patient_users:
+            p_row = profile_by_user.get(u.id)
+            sessions_count = int(
+                (
+                    await db.execute(
+                        select(func.count(RehabilitationSessionORM.id)).where(
+                            RehabilitationSessionORM.patient_user_id == u.id
+                        )
+                    )
+                ).scalar_one()
+                or 0
+            )
+            active_assignments = int(
+                (
+                    await db.execute(
+                        select(func.count(ExerciseAssignmentORM.id)).where(
+                            ExerciseAssignmentORM.patient_user_id == u.id,
+                            ExerciseAssignmentORM.status == AssignmentStatus.ACTIVE.value,
+                        )
+                    )
+                ).scalar_one()
+                or 0
+            )
+            t_name = (
+                therapist_name_by_uid.get(p_row.assigned_therapist_user_id)
+                if p_row and p_row.assigned_therapist_user_id
+                else None
+            )
+            items.append(_format_patient_item(u, p_row, t_name, sessions_count, active_assignments))
+
+        return AdminPatientListResponse(patients=items, total=len(items))
+
+
+async def list_therapists(search: Optional[str] = None) -> AdminTherapistListResponse:
+    """List all physiotherapist/therapist accounts with profile details and patient counts."""
+    async with open_pg_session() as db:
+        conditions = [UserORM.role.in_(_CLINICIAN_ROLES)]
+        if search and search.strip():
+            term = escape_like(search.strip())
+            pattern = f"%{term}%"
+            conditions.append(
+                or_(
+                    UserORM.full_name.ilike(pattern, escape="\\"),
+                    UserORM.name.ilike(pattern, escape="\\"),
+                    UserORM.email.ilike(pattern, escape="\\"),
+                )
+            )
+
+        clinicians = (
+            await db.execute(
+                select(UserORM).where(*conditions).order_by(UserORM.created_at.desc()).limit(200)
+            )
+        ).scalars().all()
+        therapist_profiles = (await db.execute(select(TherapistORM).limit(200))).scalars().all()
+        profile_by_user: Dict[uuid.UUID, TherapistORM] = {tp.user_id: tp for tp in therapist_profiles}
+
+        items: List[AdminTherapistItem] = []
+        for c in clinicians:
+            t_row = profile_by_user.get(c.id)
+            assigned_count = int(
+                (
+                    await db.execute(
+                        select(func.count(PatientORM.id)).where(
+                            PatientORM.assigned_therapist_user_id == c.id
+                        )
+                    )
+                ).scalar_one()
+                or 0
+            )
+            items.append(
+                AdminTherapistItem(
+                    id=str(c.id),
+                    user_id=str(c.id),
+                    therapist_profile_id=str(t_row.id) if t_row else None,
+                    full_name=c.full_name or c.name or "Physiotherapist",
+                    email=c.email or "",
+                    role=UserRole(str(c.role or UserRole.PHYSIOTHERAPIST.value).lower()),
+                    is_active=bool(c.is_active),
+                    status=str(c.status or UserStatus.ACTIVE.value),
+                    license_number=t_row.license_number if t_row else None,
+                    specialty=t_row.specialty if t_row else None,
+                    clinic_organization=t_row.clinic_organization if t_row else None,
+                    is_accepting_patients=bool(t_row.is_accepting_patients) if t_row else True,
+                    assigned_patients_count=assigned_count,
+                    created_at=ensure_aware_utc(c.created_at),
+                )
+            )
+
+        return AdminTherapistListResponse(therapists=items, total=len(items))
+
+
+async def _resolve_patient_user_and_profile(
+    db: AsyncSession,
+    patient_id: str,
+) -> Tuple[Optional[UserORM], Optional[PatientORM]]:
+    """Resolve patient UserORM + optional PatientORM from either profile ID or user ID."""
+    patient_row = await resolve_orm_by_id(db, PatientORM, patient_id)
+    if patient_row is not None:
+        user_row = (
+            await db.execute(select(UserORM).where(UserORM.id == patient_row.user_id))
+        ).scalar_one_or_none()
+        return user_row, patient_row
+
+    user_row = await resolve_user_orm(db, patient_id)
+    if user_row is not None:
+        patient_row = (
+            await db.execute(select(PatientORM).where(PatientORM.user_id == user_row.id))
+        ).scalar_one_or_none()
+        return user_row, patient_row
+
+    return None, None
+
+
+async def assign_patient_to_therapist(
+    patient_id: str,
+    payload: AdminAssignPatientRequest,
+) -> AdminPatientItem:
+    """Assign a patient to a valid active physiotherapist/therapist."""
+    if not is_valid_entity_id(patient_id):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid patient ID format.",
         )
 
-    users_col = _get_col(Collections.USERS)
-    patients_col = _get_col(Collections.PATIENTS)
-    sessions_col = _get_col(Collections.REHABILITATION_SESSIONS)
-    assignments_col = _get_col(Collections.EXERCISE_ASSIGNMENTS)
+    t_input = payload.therapist_user_id.strip()
+    if not is_valid_entity_id(t_input):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid therapist ID format.",
+        )
 
-    p_oid = ObjectId(patient_id)
-    patient_doc = await patients_col.find_one(
-        {"$or": [{"_id": p_oid}, {"user_id": p_oid}, {"user_id": patient_id}]}
+    try:
+        async with open_pg_session() as db:
+            patient_user, patient_row = await _resolve_patient_user_and_profile(db, patient_id)
+            if patient_user is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Patient '{patient_id}' not found.",
+                )
+
+            if str(patient_user.role or "").lower() != UserRole.PATIENT.value:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Target account does not have the 'patient' role.",
+                )
+
+            if not patient_user.is_active or str(patient_user.status or "active").lower() == "inactive":
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Cannot assign an inactive patient account.",
+                )
+
+            therapist_user = await resolve_user_orm(db, t_input)
+            if therapist_user is None:
+                t_profile = await resolve_orm_by_id(db, TherapistORM, t_input)
+                if t_profile is not None:
+                    therapist_user = (
+                        await db.execute(select(UserORM).where(UserORM.id == t_profile.user_id))
+                    ).scalar_one_or_none()
+
+            if therapist_user is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Physiotherapist '{t_input}' not found.",
+                )
+
+            if str(therapist_user.role or "").lower() not in _CLINICIAN_ROLES:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Target clinician must have a 'physiotherapist' or 'therapist' role.",
+                )
+
+            if not therapist_user.is_active or str(therapist_user.status or "active").lower() == "inactive":
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Cannot assign patients to an inactive physiotherapist account.",
+                )
+
+            now = datetime.now(timezone.utc)
+            if patient_row is not None:
+                patient_row.assigned_therapist_user_id = therapist_user.id
+                if payload.injury_condition and payload.injury_condition.strip():
+                    patient_row.injury_condition = payload.injury_condition.strip()
+                if payload.protocol_stage and payload.protocol_stage.strip():
+                    patient_row.protocol_stage = payload.protocol_stage.strip()
+                patient_row.updated_at = now
+                await db.flush()
+                await db.refresh(patient_row)
+                updated_patient_row = patient_row
+            else:
+                updated_patient_row = PatientORM(
+                    id=uuid.uuid4(),
+                    user_id=patient_user.id,
+                    assigned_therapist_user_id=therapist_user.id,
+                    injury_condition=(payload.injury_condition or "General Rehabilitation").strip(),
+                    affected_side=AffectedSide.RIGHT.value,
+                    protocol_stage=(payload.protocol_stage or "Phase 1 Protocol").strip(),
+                    baseline_rom_degrees=90.0,
+                    target_rom_degrees=135.0,
+                    medical_notes=None,
+                    created_at=now,
+                    updated_at=now,
+                )
+                db.add(updated_patient_row)
+                try:
+                    await db.flush()
+                    await db.refresh(updated_patient_row)
+                except IntegrityError:
+                    await db.rollback()
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Conflicting patient profile record detected while saving assignment.",
+                    )
+
+            sessions_count = int(
+                (
+                    await db.execute(
+                        select(func.count(RehabilitationSessionORM.id)).where(
+                            RehabilitationSessionORM.patient_user_id == patient_user.id
+                        )
+                    )
+                ).scalar_one()
+                or 0
+            )
+            active_assignments = int(
+                (
+                    await db.execute(
+                        select(func.count(ExerciseAssignmentORM.id)).where(
+                            ExerciseAssignmentORM.patient_user_id == patient_user.id,
+                            ExerciseAssignmentORM.status == AssignmentStatus.ACTIVE.value,
+                        )
+                    )
+                ).scalar_one()
+                or 0
+            )
+
+            t_name = therapist_user.full_name or therapist_user.name or "Physiotherapist"
+            p_name = patient_user.full_name or patient_user.name or "Patient"
+
+            try:
+                stamp_key = now.isoformat()
+                await notification_service.create_notification(
+                    recipient_user_id=str(patient_user.id),
+                    notification_type=NotificationType.PATIENT_ASSIGNED,
+                    title=f"Physiotherapist Assigned — {t_name}",
+                    message=f"You have been assigned to {t_name} for your rehabilitation care.",
+                    action_url="#patient-dashboard",
+                    event_key=f"care-team:{patient_user.id}:{therapist_user.id}:patient:{stamp_key}",
+                    session=db,
+                )
+                await notification_service.create_notification(
+                    recipient_user_id=str(therapist_user.id),
+                    notification_type=NotificationType.PATIENT_ASSIGNED,
+                    title=f"New Patient Assigned — {p_name}",
+                    message=f"{p_name} has been added to your physiotherapy caseload.",
+                    action_url="#physio-dashboard",
+                    event_key=f"care-team:{patient_user.id}:{therapist_user.id}:therapist:{stamp_key}",
+                    session=db,
+                )
+            except Exception:
+                pass
+
+            return _format_patient_item(
+                patient_user,
+                updated_patient_row,
+                t_name,
+                sessions_count=sessions_count,
+                active_assignments_count=active_assignments,
+            )
+    except HTTPException:
+        raise
+    except SQLAlchemyError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database error while saving patient assignment. Please try again.",
+        )
+
+
+async def get_clinic_analytics(period: str = "weekly") -> AdminAnalyticsResponse:
+    """Compute clinic-wide analytics across patients, physiotherapists, exercises, and sessions."""
+    period_key, date_range_label, cutoff, _ = resolve_period_window(
+        "weekly" if not period or period == "all" else period
     )
-    patient_user_id = patient_doc.get("user_id") if patient_doc else p_oid
-    if isinstance(patient_user_id, str) and ObjectId.is_valid(patient_user_id):
-        patient_user_id = ObjectId(patient_user_id)
 
-    patient_user = await users_col.find_one({"_id": patient_user_id}, {"hashed_password": 0})
-    if patient_user is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Patient '{patient_id}' not found.",
-        )
-    if str(patient_user.get("role", "")).lower() != UserRole.PATIENT.value:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Target account does not have the 'patient' role.",
-        )
+    try:
+        async with open_pg_session() as db:
+            total_users = int((await db.execute(select(func.count(UserORM.id)))).scalar_one() or 0)
+            active_users = int(
+                (await db.execute(select(func.count(UserORM.id)).where(UserORM.is_active.is_(True)))).scalar_one()
+                or 0
+            )
+            total_patients = int(
+                (
+                    await db.execute(
+                        select(func.count(UserORM.id)).where(UserORM.role == UserRole.PATIENT.value)
+                    )
+                ).scalar_one()
+                or 0
+            )
+            unassigned_patients = int(
+                (
+                    await db.execute(
+                        select(func.count(PatientORM.id)).where(
+                            PatientORM.assigned_therapist_user_id.is_(None)
+                        )
+                    )
+                ).scalar_one()
+                or 0
+            )
 
-    now = datetime.utcnow()
-    user_updates: Dict[str, Any] = _resolve_status_fields(payload.is_active, payload.status)
-    if payload.full_name is not None:
-        user_updates["full_name"] = payload.full_name
-        user_updates["name"] = payload.full_name
+            therapist_users = (
+                await db.execute(
+                    select(UserORM).where(UserORM.role.in_(_CLINICIAN_ROLES)).limit(200)
+                )
+            ).scalars().all()
+            patient_profiles = (await db.execute(select(PatientORM).limit(500))).scalars().all()
+            exercises = (await db.execute(select(ExerciseORM).limit(100))).scalars().all()
+            active_assignments = (
+                await db.execute(
+                    select(ExerciseAssignmentORM)
+                    .where(ExerciseAssignmentORM.status == AssignmentStatus.ACTIVE.value)
+                    .limit(500)
+                )
+            ).scalars().all()
 
-    profile_updates: Dict[str, Any] = {}
-    if payload.injury_condition is not None and payload.injury_condition != "":
-        profile_updates["injury_condition"] = payload.injury_condition
-    if payload.affected_side is not None:
-        profile_updates["affected_side"] = payload.affected_side.value
-    if payload.protocol_stage is not None and payload.protocol_stage != "":
-        profile_updates["protocol_stage"] = payload.protocol_stage
+            sess_stmt = select(RehabilitationSessionORM).order_by(
+                RehabilitationSessionORM.created_at.desc()
+            )
+            if cutoff is not None:
+                sess_stmt = sess_stmt.where(RehabilitationSessionORM.created_at >= cutoff)
+            session_rows = (await db.execute(sess_stmt.limit(1000))).scalars().all()
+            period_sessions = [session_orm_to_dict(s) for s in session_rows]
 
-    if not user_updates and not profile_updates:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No permitted fields provided for patient update.",
-        )
-
-    if user_updates:
-        user_updates["updated_at"] = now
-        await users_col.update_one({"_id": patient_user["_id"]}, {"$set": user_updates})
-        patient_user = await users_col.find_one({"_id": patient_user["_id"]}, {"hashed_password": 0})
-
-    updated_patient_doc = patient_doc
-    if profile_updates:
-        profile_updates["updated_at"] = now
-        if patient_doc:
-            await patients_col.update_one({"_id": patient_doc["_id"]}, {"$set": profile_updates})
-            updated_patient_doc = await patients_col.find_one({"_id": patient_doc["_id"]})
-        else:
-            new_profile = {
-                "_id": ObjectId(),
-                "user_id": patient_user["_id"],
-                "assigned_therapist_id": None,
-                "injury_condition": profile_updates.get("injury_condition", "General Rehabilitation"),
-                "affected_side": profile_updates.get("affected_side", AffectedSide.RIGHT.value),
-                "protocol_stage": profile_updates.get("protocol_stage", "Phase 1 Protocol"),
-                "baseline_rom_degrees": 90.0,
-                "target_rom_degrees": 135.0,
-                "medical_notes": None,
-                "created_at": now,
-                "updated_at": now,
+            active_patient_ids_in_period = {
+                str(s["patient_id"]) for s in period_sessions if s.get("patient_id")
             }
-            await patients_col.insert_one(new_profile)
-            updated_patient_doc = new_profile
 
-    therapist_name = None
-    if updated_patient_doc and updated_patient_doc.get("assigned_therapist_id"):
-        name_map = await _build_user_name_map(users_col, [updated_patient_doc["assigned_therapist_id"]])
-        therapist_name = name_map.get(str(updated_patient_doc["assigned_therapist_id"]))
+            therapist_for_patient_uid: Dict[str, str] = {}
+            patients_count_by_therapist: Dict[str, int] = {}
+            for p in patient_profiles:
+                if p.assigned_therapist_user_id:
+                    t_key = str(p.assigned_therapist_user_id)
+                    patients_count_by_therapist[t_key] = patients_count_by_therapist.get(t_key, 0) + 1
+                    therapist_for_patient_uid[str(p.user_id)] = t_key
 
-    id_list = _id_variants(str(patient_user["_id"]))
-    if updated_patient_doc and updated_patient_doc.get("_id"):
-        id_list.extend(_id_variants(str(updated_patient_doc["_id"])))
-    sessions_count = await sessions_col.count_documents({"patient_id": {"$in": id_list}})
-    active_assignments = await assignments_col.count_documents(
-        {"patient_id": {"$in": id_list}, "status": AssignmentStatus.ACTIVE.value}
-    )
-    return _format_patient_item(
-        patient_user,
-        updated_patient_doc,
-        therapist_name,
-        sessions_count=sessions_count,
-        active_assignments_count=active_assignments,
-    )
+            sessions_by_therapist: Dict[str, int] = {}
+            for s in period_sessions:
+                t_key = therapist_for_patient_uid.get(str(s.get("patient_id")))
+                if t_key:
+                    sessions_by_therapist[t_key] = sessions_by_therapist.get(t_key, 0) + 1
+
+            prescriptions_by_therapist: Dict[str, int] = {}
+            prescriptions_by_ex: Dict[str, int] = {}
+            for a in active_assignments:
+                t_key = str(a.therapist_user_id)
+                prescriptions_by_therapist[t_key] = prescriptions_by_therapist.get(t_key, 0) + 1
+                ex_key = str(a.exercise_slug or a.exercise_name or "")
+                if ex_key:
+                    prescriptions_by_ex[ex_key] = prescriptions_by_ex.get(ex_key, 0) + 1
+
+            therapist_activity: List[AdminTherapistActivityItem] = []
+            active_therapists_in_period = 0
+            for tu in therapist_users:
+                uid_str = str(tu.id)
+                caseload = patients_count_by_therapist.get(uid_str, 0)
+                rx_cnt = prescriptions_by_therapist.get(uid_str, 0)
+                sess_cnt = sessions_by_therapist.get(uid_str, 0)
+                if sess_cnt > 0 or rx_cnt > 0:
+                    active_therapists_in_period += 1
+
+                therapist_activity.append(
+                    AdminTherapistActivityItem(
+                        therapist_user_id=uid_str,
+                        full_name=tu.full_name or tu.name or "Physiotherapist",
+                        email=tu.email or "",
+                        role=tu.role or UserRole.PHYSIOTHERAPIST.value,
+                        is_active=bool(tu.is_active),
+                        assigned_patients_count=caseload,
+                        active_prescriptions_count=rx_cnt,
+                        sessions_in_period=sess_cnt,
+                    )
+                )
+
+            usage_groups: Dict[str, Dict[str, Any]] = {}
+            for ex in exercises:
+                usage_groups[ex.slug] = {
+                    "name": ex.name or ex.slug,
+                    "slug": ex.slug,
+                    "is_active": is_exercise_active(ex, ex.slug),
+                    "docs": [],
+                }
+
+            for s in period_sessions:
+                slug = str(s.get("exercise_slug") or "")
+                name = s.get("exercise_name") or slug or "Unknown Exercise"
+                key = slug if slug in usage_groups else (slug or name)
+                if key not in usage_groups:
+                    usage_groups[key] = {
+                        "name": name,
+                        "slug": slug or None,
+                        "is_active": is_exercise_active(None, slug) if slug else True,
+                        "docs": [],
+                    }
+                usage_groups[key]["docs"].append(s)
+
+            exercise_usage: List[AdminExerciseUsageItem] = []
+            for grp in usage_groups.values():
+                docs = grp["docs"]
+                slug = grp["slug"]
+                inc_cnt = sum(1 for d in docs if is_session_incomplete(d))
+                comp_cnt = len(docs) - inc_cnt
+                accs = [
+                    float(d["average_form_accuracy_pct"])
+                    for d in docs
+                    if _has_valid_measured_accuracy(d)
+                ]
+                angs = [
+                    ang
+                    for d in docs
+                    if _has_valid_measured_angle(d) and (ang := _session_peak_angle(d)) is not None
+                ]
+                rx_count = prescriptions_by_ex.get(str(slug or ""), 0) or prescriptions_by_ex.get(grp["name"], 0)
+                exercise_usage.append(
+                    AdminExerciseUsageItem(
+                        exercise_name=grp["name"],
+                        exercise_slug=slug,
+                        is_active=grp["is_active"],
+                        completed_sessions=comp_cnt,
+                        incomplete_sessions=inc_cnt,
+                        total_reps=sum(int(d.get("reps_completed", 0) or 0) for d in docs),
+                        total_sets=sum(int(d.get("sets_completed", 0) or 0) for d in docs),
+                        total_duration_seconds=sum(int(d.get("duration_seconds", 0) or 0) for d in docs),
+                        measured_form_accuracy_pct=round(sum(accs) / len(accs), 1) if accs else None,
+                        peak_angle_degrees=round(max(angs), 1) if angs else None,
+                        active_prescriptions_count=rx_count,
+                    )
+                )
+            exercise_usage.sort(
+                key=lambda item: (item.is_active, item.completed_sessions + item.incomplete_sessions),
+                reverse=True,
+            )
+
+            total_incomplete = sum(1 for d in period_sessions if is_session_incomplete(d))
+            total_completed = len(period_sessions) - total_incomplete
+            all_accs = [
+                float(d["average_form_accuracy_pct"])
+                for d in period_sessions
+                if _has_valid_measured_accuracy(d)
+            ]
+            all_angs = [
+                ang
+                for d in period_sessions
+                if _has_valid_measured_angle(d) and (ang := _session_peak_angle(d)) is not None
+            ]
+
+            notices: List[str] = []
+            if len(period_sessions) == 0:
+                notices.append(f"No clinic sessions recorded in {date_range_label.lower()}.")
+            elif len(all_accs) == 0:
+                notices.append("Movement quality scores were not recorded in sessions for this period (marked Unavailable).")
+
+            return AdminAnalyticsResponse(
+                period=period_key,
+                date_range_label=date_range_label,
+                total_users=total_users,
+                active_users=active_users,
+                total_patients=total_patients,
+                active_patients_in_period=len(active_patient_ids_in_period),
+                unassigned_patients=unassigned_patients,
+                total_physiotherapists=len(therapist_users),
+                active_physiotherapists_in_period=active_therapists_in_period,
+                completed_sessions_count=total_completed,
+                incomplete_sessions_count=total_incomplete,
+                total_reps_completed=sum(int(d.get("reps_completed", 0) or 0) for d in period_sessions),
+                total_sets_completed=sum(int(d.get("sets_completed", 0) or 0) for d in period_sessions),
+                total_duration_seconds=sum(int(d.get("duration_seconds", 0) or 0) for d in period_sessions),
+                active_prescriptions_count=len(active_assignments),
+                measured_form_accuracy_pct=round(sum(all_accs) / len(all_accs), 1) if all_accs else None,
+                peak_angle_degrees=round(max(all_angs), 1) if all_angs else None,
+                exercise_usage=exercise_usage,
+                therapist_activity=therapist_activity,
+                unavailable_notices=notices,
+            )
+    except SQLAlchemyError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database error while loading clinic analytics.",
+        )
+
+
+async def update_patient_account(
+    patient_id: str,
+    payload: AdminPatientUpdateRequest,
+) -> AdminPatientItem:
+    """Safely update permitted patient user/profile details without privilege changes."""
+    if not is_valid_entity_id(patient_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid patient ID format.",
+        )
+
+    async with open_pg_session() as db:
+        patient_user, patient_row = await _resolve_patient_user_and_profile(db, patient_id)
+        if patient_user is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Patient '{patient_id}' not found.",
+            )
+        if str(patient_user.role or "").lower() != UserRole.PATIENT.value:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Target account does not have the 'patient' role.",
+            )
+
+        status_updates = _resolve_status_fields(payload.is_active, payload.status)
+        has_user_updates = payload.full_name is not None or bool(status_updates)
+
+        profile_updates: Dict[str, Any] = {}
+        if payload.injury_condition is not None and payload.injury_condition != "":
+            profile_updates["injury_condition"] = payload.injury_condition
+        if payload.affected_side is not None:
+            profile_updates["affected_side"] = payload.affected_side.value
+        if payload.protocol_stage is not None and payload.protocol_stage != "":
+            profile_updates["protocol_stage"] = payload.protocol_stage
+
+        if not has_user_updates and not profile_updates:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No permitted fields provided for patient update.",
+            )
+
+        now = datetime.now(timezone.utc)
+        if has_user_updates:
+            if payload.full_name is not None:
+                patient_user.full_name = payload.full_name
+                patient_user.name = payload.full_name
+            if "is_active" in status_updates:
+                patient_user.is_active = status_updates["is_active"]
+            if "status" in status_updates:
+                patient_user.status = status_updates["status"]
+            patient_user.updated_at = now
+
+        if profile_updates:
+            if patient_row is not None:
+                for k, v in profile_updates.items():
+                    setattr(patient_row, k, v)
+                patient_row.updated_at = now
+            else:
+                patient_row = PatientORM(
+                    id=uuid.uuid4(),
+                    user_id=patient_user.id,
+                    assigned_therapist_user_id=None,
+                    injury_condition=profile_updates.get("injury_condition", "General Rehabilitation"),
+                    affected_side=profile_updates.get("affected_side", AffectedSide.RIGHT.value),
+                    protocol_stage=profile_updates.get("protocol_stage", "Phase 1 Protocol"),
+                    baseline_rom_degrees=90.0,
+                    target_rom_degrees=135.0,
+                    medical_notes=None,
+                    created_at=now,
+                    updated_at=now,
+                )
+                db.add(patient_row)
+
+        await db.flush()
+        await db.refresh(patient_user)
+        if patient_row is not None:
+            await db.refresh(patient_row)
+
+        therapist_name = None
+        if patient_row and patient_row.assigned_therapist_user_id:
+            name_map = await _build_user_name_map(db, [patient_row.assigned_therapist_user_id])
+            therapist_name = name_map.get(str(patient_row.assigned_therapist_user_id))
+
+        sessions_count = int(
+            (
+                await db.execute(
+                    select(func.count(RehabilitationSessionORM.id)).where(
+                        RehabilitationSessionORM.patient_user_id == patient_user.id
+                    )
+                )
+            ).scalar_one()
+            or 0
+        )
+        active_assignments = int(
+            (
+                await db.execute(
+                    select(func.count(ExerciseAssignmentORM.id)).where(
+                        ExerciseAssignmentORM.patient_user_id == patient_user.id,
+                        ExerciseAssignmentORM.status == AssignmentStatus.ACTIVE.value,
+                    )
+                )
+            ).scalar_one()
+            or 0
+        )
+        return _format_patient_item(
+            patient_user,
+            patient_row,
+            therapist_name,
+            sessions_count=sessions_count,
+            active_assignments_count=active_assignments,
+        )
 
 
 async def update_therapist_account(
@@ -1004,112 +1051,126 @@ async def update_therapist_account(
     acting_admin_id: str,
 ) -> AdminTherapistItem:
     """Safely update permitted clinician account and profile details."""
-    if not ObjectId.is_valid(therapist_id):
+    if not is_valid_entity_id(therapist_id):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid clinician ID format.",
         )
 
-    users_col = _get_col(Collections.USERS)
-    therapists_col = _get_col(Collections.THERAPISTS)
-    patients_col = _get_col(Collections.PATIENTS)
-
-    t_oid = ObjectId(therapist_id)
-    therapist_doc = await therapists_col.find_one(
-        {"$or": [{"_id": t_oid}, {"user_id": t_oid}, {"user_id": therapist_id}]}
-    )
-    t_user_id = therapist_doc.get("user_id") if therapist_doc else t_oid
-    if isinstance(t_user_id, str) and ObjectId.is_valid(t_user_id):
-        t_user_id = ObjectId(t_user_id)
-
-    clinician_user = await users_col.find_one({"_id": t_user_id}, {"hashed_password": 0})
-    if clinician_user is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Physiotherapist '{therapist_id}' not found.",
-        )
-    if str(clinician_user.get("role", "")).lower() not in _CLINICIAN_ROLES:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Target account does not have a physiotherapist or therapist role.",
-        )
-
-    if str(clinician_user["_id"]) == acting_admin_id and (
-        payload.is_active is False or payload.status == UserStatus.INACTIVE
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Administrators cannot deactivate their own active account.",
-        )
-
-    now = datetime.utcnow()
-    user_updates: Dict[str, Any] = _resolve_status_fields(payload.is_active, payload.status)
-    if payload.full_name is not None:
-        user_updates["full_name"] = payload.full_name
-        user_updates["name"] = payload.full_name
-
-    profile_updates: Dict[str, Any] = {}
-    if payload.license_number is not None:
-        profile_updates["license_number"] = payload.license_number or None
-    if payload.specialty is not None and payload.specialty != "":
-        profile_updates["specialty"] = payload.specialty
-    if payload.clinic_organization is not None:
-        profile_updates["clinic_organization"] = payload.clinic_organization or None
-    if payload.is_accepting_patients is not None:
-        profile_updates["is_accepting_patients"] = payload.is_accepting_patients
-
-    if not user_updates and not profile_updates:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No permitted fields provided for clinician update.",
-        )
-
-    if user_updates:
-        user_updates["updated_at"] = now
-        await users_col.update_one({"_id": clinician_user["_id"]}, {"$set": user_updates})
-        clinician_user = await users_col.find_one({"_id": clinician_user["_id"]}, {"hashed_password": 0})
-
-    updated_doc = therapist_doc
-    if profile_updates:
-        profile_updates["updated_at"] = now
-        if therapist_doc:
-            await therapists_col.update_one({"_id": therapist_doc["_id"]}, {"$set": profile_updates})
-            updated_doc = await therapists_col.find_one({"_id": therapist_doc["_id"]})
+    async with open_pg_session() as db:
+        therapist_row = await resolve_orm_by_id(db, TherapistORM, therapist_id)
+        if therapist_row is not None:
+            clinician_user = (
+                await db.execute(select(UserORM).where(UserORM.id == therapist_row.user_id))
+            ).scalar_one_or_none()
         else:
-            new_profile = {
-                "_id": ObjectId(),
-                "user_id": clinician_user["_id"],
-                "license_number": profile_updates.get("license_number") or "Pending Verification",
-                "specialty": profile_updates.get("specialty") or "Orthopedic & Sports Physical Therapy",
-                "clinic_organization": profile_updates.get("clinic_organization") or "AI Rehab Clinic",
-                "is_accepting_patients": profile_updates.get("is_accepting_patients", True),
-                "created_at": now,
-                "updated_at": now,
-            }
-            await therapists_col.insert_one(new_profile)
-            updated_doc = new_profile
+            clinician_user = await resolve_user_orm(db, therapist_id)
+            if clinician_user is not None:
+                therapist_row = (
+                    await db.execute(
+                        select(TherapistORM).where(TherapistORM.user_id == clinician_user.id)
+                    )
+                ).scalar_one_or_none()
 
-    t_id_variants: List[Any] = _id_variants(str(clinician_user["_id"]))
-    if updated_doc and updated_doc.get("_id"):
-        t_id_variants.extend(_id_variants(str(updated_doc["_id"])))
-    assigned_count = await patients_col.count_documents({"assigned_therapist_id": {"$in": t_id_variants}})
+        if clinician_user is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Physiotherapist '{therapist_id}' not found.",
+            )
+        if str(clinician_user.role or "").lower() not in _CLINICIAN_ROLES:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Target account does not have a physiotherapist or therapist role.",
+            )
 
-    return AdminTherapistItem(
-        id=str(clinician_user["_id"]),
-        user_id=str(clinician_user["_id"]),
-        therapist_profile_id=str(updated_doc["_id"]) if updated_doc and updated_doc.get("_id") else None,
-        full_name=clinician_user.get("full_name") or clinician_user.get("name") or "Physiotherapist",
-        email=clinician_user.get("email", ""),
-        role=UserRole(str(clinician_user.get("role", UserRole.PHYSIOTHERAPIST.value)).lower()),
-        is_active=bool(clinician_user.get("is_active", True)),
-        status=str(clinician_user.get("status", UserStatus.ACTIVE.value)),
-        license_number=updated_doc.get("license_number") if updated_doc else None,
-        specialty=updated_doc.get("specialty") if updated_doc else None,
-        clinic_organization=updated_doc.get("clinic_organization") if updated_doc else None,
-        is_accepting_patients=bool(updated_doc.get("is_accepting_patients", True)) if updated_doc else True,
-        assigned_patients_count=assigned_count,
-        created_at=clinician_user.get("created_at"),
-    )
+        if str(clinician_user.id) == acting_admin_id and (
+            payload.is_active is False or payload.status == UserStatus.INACTIVE
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Administrators cannot deactivate their own active account.",
+            )
+
+        status_updates = _resolve_status_fields(payload.is_active, payload.status)
+        has_user_updates = payload.full_name is not None or bool(status_updates)
+
+        profile_updates: Dict[str, Any] = {}
+        if payload.license_number is not None:
+            profile_updates["license_number"] = payload.license_number or "Pending Verification"
+        if payload.specialty is not None and payload.specialty != "":
+            profile_updates["specialty"] = payload.specialty
+        if payload.clinic_organization is not None:
+            profile_updates["clinic_organization"] = payload.clinic_organization or "AI Rehab Clinic"
+        if payload.is_accepting_patients is not None:
+            profile_updates["is_accepting_patients"] = payload.is_accepting_patients
+
+        if not has_user_updates and not profile_updates:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No permitted fields provided for clinician update.",
+            )
+
+        now = datetime.now(timezone.utc)
+        if has_user_updates:
+            if payload.full_name is not None:
+                clinician_user.full_name = payload.full_name
+                clinician_user.name = payload.full_name
+            if "is_active" in status_updates:
+                clinician_user.is_active = status_updates["is_active"]
+            if "status" in status_updates:
+                clinician_user.status = status_updates["status"]
+            clinician_user.updated_at = now
+
+        if profile_updates:
+            if therapist_row is not None:
+                for k, v in profile_updates.items():
+                    setattr(therapist_row, k, v)
+                therapist_row.updated_at = now
+            else:
+                therapist_row = TherapistORM(
+                    id=uuid.uuid4(),
+                    user_id=clinician_user.id,
+                    license_number=profile_updates.get("license_number") or "Pending Verification",
+                    specialty=profile_updates.get("specialty") or "Orthopedic & Sports Physical Therapy",
+                    clinic_organization=profile_updates.get("clinic_organization") or "AI Rehab Clinic",
+                    is_accepting_patients=profile_updates.get("is_accepting_patients", True),
+                    created_at=now,
+                    updated_at=now,
+                )
+                db.add(therapist_row)
+
+        await db.flush()
+        await db.refresh(clinician_user)
+        if therapist_row is not None:
+            await db.refresh(therapist_row)
+
+        assigned_count = int(
+            (
+                await db.execute(
+                    select(func.count(PatientORM.id)).where(
+                        PatientORM.assigned_therapist_user_id == clinician_user.id
+                    )
+                )
+            ).scalar_one()
+            or 0
+        )
+
+        return AdminTherapistItem(
+            id=str(clinician_user.id),
+            user_id=str(clinician_user.id),
+            therapist_profile_id=str(therapist_row.id) if therapist_row else None,
+            full_name=clinician_user.full_name or clinician_user.name or "Physiotherapist",
+            email=clinician_user.email or "",
+            role=UserRole(str(clinician_user.role or UserRole.PHYSIOTHERAPIST.value).lower()),
+            is_active=bool(clinician_user.is_active),
+            status=str(clinician_user.status or UserStatus.ACTIVE.value),
+            license_number=therapist_row.license_number if therapist_row else None,
+            specialty=therapist_row.specialty if therapist_row else None,
+            clinic_organization=therapist_row.clinic_organization if therapist_row else None,
+            is_accepting_patients=bool(therapist_row.is_accepting_patients) if therapist_row else True,
+            assigned_patients_count=assigned_count,
+            created_at=ensure_aware_utc(clinician_user.created_at),
+        )
 
 
 async def list_clinic_sessions(
@@ -1119,74 +1180,71 @@ async def list_clinic_sessions(
     limit: int = 50,
 ) -> AdminSessionListResponse:
     """List clinic-wide rehabilitation sessions for admin monitoring (never alters clinical data)."""
-    users_col = _get_col(Collections.USERS)
-    patients_col = _get_col(Collections.PATIENTS)
-    sessions_col = _get_col(Collections.REHABILITATION_SESSIONS)
-
     safe_limit = max(1, min(200, limit))
-    query: Dict[str, Any] = {}
-    if patient_id and patient_id.strip():
-        raw_pid = patient_id.strip()
-        id_candidates = _id_variants(raw_pid)
-        if ObjectId.is_valid(raw_pid):
-            p_doc = await patients_col.find_one(
-                {"$or": [{"_id": ObjectId(raw_pid)}, {"user_id": ObjectId(raw_pid)}, {"user_id": raw_pid}]}
+
+    async with open_pg_session() as db:
+        conditions = []
+        if patient_id and patient_id.strip():
+            patient_user, _ = await _resolve_patient_user_and_profile(db, patient_id.strip())
+            if patient_user is None:
+                return AdminSessionListResponse(sessions=[], total=0)
+            conditions.append(RehabilitationSessionORM.patient_user_id == patient_user.id)
+
+        if exercise_slug and exercise_slug.strip():
+            conditions.append(RehabilitationSessionORM.exercise_slug == exercise_slug.strip())
+
+        rows = (
+            await db.execute(
+                select(RehabilitationSessionORM)
+                .where(*conditions)
+                .order_by(RehabilitationSessionORM.created_at.desc())
+                .limit(safe_limit)
             )
-            if p_doc:
-                if p_doc.get("_id"):
-                    id_candidates.extend(_id_variants(str(p_doc["_id"])))
-                if p_doc.get("user_id"):
-                    id_candidates.extend(_id_variants(str(p_doc["user_id"])))
-        query["patient_id"] = {"$in": list(dict.fromkeys(id_candidates))}
+        ).scalars().all()
 
-    if exercise_slug and exercise_slug.strip():
-        query["exercise_slug"] = exercise_slug.strip()
+        patient_profiles = (await db.execute(select(PatientORM).limit(500))).scalars().all()
+        patient_therapist_map: Dict[uuid.UUID, uuid.UUID] = {}
+        lookup_ids: List[Any] = [r.patient_user_id for r in rows]
+        for p in patient_profiles:
+            if p.assigned_therapist_user_id:
+                patient_therapist_map[p.user_id] = p.assigned_therapist_user_id
+                lookup_ids.append(p.assigned_therapist_user_id)
 
-    docs = await sessions_col.find(query).sort("created_at", -1).limit(safe_limit).to_list(length=safe_limit)
-    patient_profiles = await patients_col.find({}).to_list(length=500)
+        name_map = await _build_user_name_map(db, lookup_ids)
 
-    patient_therapist_map: Dict[str, str] = {}
-    lookup_ids: List[Any] = [d.get("patient_id") for d in docs]
-    for p in patient_profiles:
-        tid = p.get("assigned_therapist_id")
-        if tid:
-            lookup_ids.append(tid)
-            if p.get("user_id"):
-                patient_therapist_map[str(p["user_id"])] = str(tid)
-            if p.get("_id"):
-                patient_therapist_map[str(p["_id"])] = str(tid)
+        items: List[AdminSessionItem] = []
+        for s_row in rows:
+            s_dict = session_orm_to_dict(s_row)
+            inc = is_session_incomplete(s_dict)
+            if status_filter == "completed" and inc:
+                continue
+            if status_filter == "incomplete" and not inc:
+                continue
 
-    name_map = await _build_user_name_map(users_col, lookup_ids)
-
-    items: List[AdminSessionItem] = []
-    for s in docs:
-        inc = is_session_incomplete(s)
-        if status_filter == "completed" and inc:
-            continue
-        if status_filter == "incomplete" and not inc:
-            continue
-
-        pid_str = str(s.get("patient_id") or "")
-        tid_str = patient_therapist_map.get(pid_str)
-        raw_acc = float(s["average_form_accuracy_pct"]) if _has_valid_measured_accuracy(s) else None
-        peak_ang = _session_peak_angle(s) if _has_valid_measured_angle(s) else None
-
-        items.append(
-            AdminSessionItem(
-                id=str(s["_id"]),
-                patient_id=pid_str,
-                patient_name=name_map.get(pid_str, "Patient"),
-                therapist_name=name_map.get(tid_str) if tid_str else None,
-                exercise_name=s.get("exercise_name") or s.get("exercise_slug") or "Rehabilitation Exercise",
-                exercise_slug=s.get("exercise_slug"),
-                reps_completed=int(s.get("reps_completed", 0) or 0),
-                sets_completed=int(s.get("sets_completed", 0) or 0),
-                duration_seconds=int(s.get("duration_seconds", 0) or 0),
-                is_incomplete=inc,
-                average_form_accuracy_pct=round(raw_acc, 1) if raw_acc is not None else None,
-                peak_angle_degrees=round(float(peak_ang), 1) if peak_ang is not None else None,
-                created_at=s.get("created_at"),
+            tid = patient_therapist_map.get(s_row.patient_user_id)
+            raw_acc = (
+                float(s_row.average_form_accuracy_pct)
+                if _has_valid_measured_accuracy(s_dict) and s_row.average_form_accuracy_pct is not None
+                else None
             )
-        )
+            peak_ang = _session_peak_angle(s_dict) if _has_valid_measured_angle(s_dict) else None
 
-    return AdminSessionListResponse(sessions=items, total=len(items))
+            items.append(
+                AdminSessionItem(
+                    id=str(s_row.id),
+                    patient_id=str(s_row.patient_user_id),
+                    patient_name=name_map.get(str(s_row.patient_user_id), "Patient"),
+                    therapist_name=name_map.get(str(tid)) if tid else None,
+                    exercise_name=s_row.exercise_name or s_row.exercise_slug or "Rehabilitation Exercise",
+                    exercise_slug=s_row.exercise_slug,
+                    reps_completed=int(s_row.reps_completed or 0),
+                    sets_completed=int(s_row.sets_completed or 0),
+                    duration_seconds=int(s_row.duration_seconds or 0),
+                    is_incomplete=inc,
+                    average_form_accuracy_pct=round(raw_acc, 1) if raw_acc is not None else None,
+                    peak_angle_degrees=round(float(peak_ang), 1) if peak_ang is not None else None,
+                    created_at=ensure_aware_utc(s_row.created_at),
+                )
+            )
+
+        return AdminSessionListResponse(sessions=items, total=len(items))

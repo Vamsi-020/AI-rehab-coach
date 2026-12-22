@@ -1,17 +1,18 @@
-"""Unit tests for backend/app/scripts/reset_patient_password.py."""
+"""Unit tests for backend/app/scripts/reset_patient_password.py (PostgreSQL)."""
 
 import asyncio
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
-from bson import ObjectId
 import pytest
 
 from backend.app.core.security import verify_password
+from backend.app.models.sql_models import UserORM
 from backend.app.scripts.reset_patient_password import (
     TARGET_EMAIL,
     _reset_patient_password,
     validate_new_password,
 )
+from backend.tests.pg_test_utils import PgTestEnv
 
 
 class TestPasswordValidation:
@@ -37,91 +38,59 @@ class TestPasswordValidation:
 
 
 class TestResetPatientPasswordExecution:
-    @staticmethod
-    def _mock_cursor(docs):
-        cursor = MagicMock()
-        cursor.to_list = AsyncMock(return_value=docs)
-        return cursor
-
     def test_refuses_non_patient_role(self, capsys):
-        admin_doc = {
-            "_id": ObjectId(),
-            "email": TARGET_EMAIL,
-            "role": "admin",
-            "is_active": True,
-            "status": "active",
-        }
-        users_col = MagicMock()
-        users_col.find.return_value = self._mock_cursor([admin_doc])
-        users_col.update_one = AsyncMock()
+        env = PgTestEnv()
+        env.run(env.init_schema())
+        env.seed_user(email=TARGET_EMAIL, role="admin", password="OldAdminPassword123!")
 
         with (
-            patch("backend.app.scripts.reset_patient_password.db_manager.connect", AsyncMock()),
-            patch("backend.app.scripts.reset_patient_password.db_manager.disconnect", AsyncMock()),
-            patch("backend.app.scripts.reset_patient_password.db_manager.is_connected", True),
-            patch("backend.app.scripts.reset_patient_password.db_manager.get_collection", return_value=users_col),
+            patch("backend.app.scripts.reset_patient_password.pg_manager.connect", AsyncMock(return_value=True)),
+            patch("backend.app.scripts.reset_patient_password.pg_manager.disconnect", AsyncMock()),
+            patch("backend.app.scripts.reset_patient_password.pg_manager.is_connected", True),
+            patch("backend.app.scripts.reset_patient_password.pg_manager.session_factory", env.session_factory),
         ):
             ok = asyncio.run(_reset_patient_password("NewSecretPass123!"))
 
         assert ok is False
-        users_col.update_one.assert_not_awaited()
         out = capsys.readouterr().out
         assert "Refusing password reset" in out
         assert "NewSecretPass123!" not in out
+        env.run(env.dispose())
 
     def test_updates_only_hash_and_timestamp_and_never_prints_secrets(self, capsys):
-        patient_id = ObjectId()
-        patient_doc = {
-            "_id": patient_id,
-            "email": TARGET_EMAIL,
-            "role": "patient",
-            "is_active": True,
-            "status": "active",
-        }
-        captured_update = {}
-
-        async def _fake_update_one(filter_q, update_doc):
-            captured_update["filter"] = filter_q
-            captured_update["update"] = update_doc
-            return MagicMock(matched_count=1, modified_count=1)
-
-        async def _fake_find_one(filter_q, projection):
-            return {
-                **patient_doc,
-                "hashed_password": captured_update["update"]["$set"]["hashed_password"],
-            }
-
-        users_col = MagicMock()
-        users_col.find.return_value = self._mock_cursor([patient_doc])
-        users_col.update_one = AsyncMock(side_effect=_fake_update_one)
-        users_col.find_one = AsyncMock(side_effect=_fake_find_one)
+        env = PgTestEnv()
+        env.run(env.init_schema())
+        seeded = env.seed_user(email=TARGET_EMAIL, role="patient", password="OldPatientPass123!")
 
         secret = "PatientNewPass99!"
         with (
-            patch("backend.app.scripts.reset_patient_password.db_manager.connect", AsyncMock()),
-            patch("backend.app.scripts.reset_patient_password.db_manager.disconnect", AsyncMock()),
-            patch("backend.app.scripts.reset_patient_password.db_manager.is_connected", True),
-            patch("backend.app.scripts.reset_patient_password.db_manager.get_collection", return_value=users_col),
+            patch("backend.app.scripts.reset_patient_password.pg_manager.connect", AsyncMock(return_value=True)),
+            patch("backend.app.scripts.reset_patient_password.pg_manager.disconnect", AsyncMock()),
+            patch("backend.app.scripts.reset_patient_password.pg_manager.is_connected", True),
+            patch("backend.app.scripts.reset_patient_password.pg_manager.session_factory", env.session_factory),
         ):
             ok = asyncio.run(_reset_patient_password(secret))
 
         assert ok is True
-        set_fields = captured_update["update"]["$set"]
-        assert set(set_fields.keys()) == {"hashed_password", "updated_at"}
-        assert verify_password(secret, set_fields["hashed_password"]) is True
+        rows = env.all_rows(UserORM)
+        assert len(rows) == 1
+        updated = rows[0]
+        assert updated.id == seeded.id
+        assert updated.role == "patient"
+        assert verify_password(secret, updated.hashed_password) is True
+        assert updated.password_changed_at is not None
 
         out = capsys.readouterr().out
         assert TARGET_EMAIL in out
         assert secret not in out
         assert "$2b$" not in out
-        assert set_fields["hashed_password"] not in out
+        assert updated.hashed_password not in out
+        env.run(env.dispose())
 
     def test_handles_connection_failure_safely(self, capsys):
-        with (
-            patch(
-                "backend.app.scripts.reset_patient_password.db_manager.connect",
-                AsyncMock(side_effect=RuntimeError("mongodb+srv://user:pass@cluster.mongodb.net failed")),
-            ),
+        with patch(
+            "backend.app.scripts.reset_patient_password.pg_manager.connect",
+            AsyncMock(side_effect=RuntimeError("postgresql://user:pass@db.supabase.co:5432/postgres failed")),
         ):
             ok = asyncio.run(_reset_patient_password("NewSecretPass123!"))
 

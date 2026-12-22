@@ -158,17 +158,25 @@ Verify that the backend is active by accessing either health endpoint:
 
 ---
 
-## 9. Database Seeding & Testing
+## 9. Database Migrations, Seeding & Testing (Supabase PostgreSQL + Docker)
 
-### Seeding Exercise Catalog (MongoDB):
+- **Deployment Architecture:** Single-service container (`backend/Dockerfile`: FastAPI serving the built React/Vite SPA and `/api/*` endpoints; see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)).
+- **Primary Database:** Supabase PostgreSQL 17 via SQLAlchemy 2.x + `psycopg` + Alembic (`backend/alembic/`).
+
+### Applying Alembic Schema Migrations:
+```powershell
+.\backend\venv\Scripts\alembic.exe -c backend/alembic.ini upgrade head
+```
+
+### Seeding Exercise Catalog (PostgreSQL):
 ```powershell
 $env:PYTHONPATH="."
-.\backend\venv\Scripts\python -m backend.app.scripts.seed_exercises
+.\backend\venv\Scripts\python.exe -m backend.app.scripts.seed_exercises
 ```
 
 ### Running Backend Pytest Suite:
 ```powershell
 $env:PYTHONPATH="."
-.\backend\venv\Scripts\pytest backend/tests/ -v
+.\backend\venv\Scripts\pytest.exe backend/tests/ -q --tb=short
 ```
 

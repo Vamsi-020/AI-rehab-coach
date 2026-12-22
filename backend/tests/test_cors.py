@@ -1,12 +1,11 @@
 """Tests for CORS middleware preflight, login headers, and production origin security."""
 
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import patch
 
-from bson import ObjectId
 from fastapi.testclient import TestClient
 
 from backend.app.core.config import Settings
-from backend.app.core.security import hash_password
+from backend.tests.pg_test_utils import use_pg_test_db
 
 
 def test_cors_headers_on_frontend_origin(client):
@@ -60,19 +59,13 @@ def test_cors_preflight_login_for_local_frontend_origins(client):
 
 def test_login_post_includes_cors_headers_for_allowed_origin(client):
     """POST /api/v1/auth/login returns 200 with exact Origin CORS headers on valid login."""
-    user_doc = {
-        "_id": ObjectId(),
-        "email": "cors-patient@clinic.org",
-        "full_name": "CORS Patient",
-        "hashed_password": hash_password("PatientPass123!"),
-        "role": "patient",
-        "status": "active",
-        "is_active": True,
-    }
-    users_col = MagicMock()
-    users_col.find_one = AsyncMock(return_value=user_doc)
-
-    with patch("backend.app.database.connection.db_manager.get_collection", return_value=users_col):
+    with use_pg_test_db() as db:
+        db.seed_user(
+            email="cors-patient@clinic.org",
+            full_name="CORS Patient",
+            role="patient",
+            password="PatientPass123!",
+        )
         res = client.post(
             "/api/v1/auth/login",
             headers={"Origin": "http://localhost:4173"},

@@ -31,7 +31,11 @@ import {
   getAppointmentStatusBadge,
 } from '../components/appointments/AppointmentScheduler';
 import { syncOfflineSessions } from '../services/sessionController';
-import { isExerciseActive, isSupportedExercise } from '../services/exerciseDefinitions';
+import {
+  isExerciseActive,
+  isSupportedExercise,
+  resolveExerciseActivation,
+} from '../services/exerciseDefinitions';
 
 /**
  * Derive real dashboard metrics and latest physiotherapist clinical feedback
@@ -102,12 +106,7 @@ function formatDateShort(isoString) {
 // ─── Prescribed Exercise Item ─────────────────────────────────────────────────
 
 const PrescribedExerciseItem = ({ assignment, onStartExercise }) => {
-  const effectiveActive =
-    typeof assignment.exercise_is_active === 'boolean'
-      ? assignment.exercise_is_active
-      : isExerciseActive(assignment.exercise_slug);
-  const isAiSupported = isSupportedExercise(assignment.exercise_slug);
-  const isAvailable = effectiveActive && isAiSupported;
+  const { isAvailable } = resolveExerciseActivation(assignment.exercise_slug, assignment);
   return (
     <div
       id={`prescription-item-${assignment.id}`}
@@ -281,13 +280,9 @@ const PatientDashboard = ({ onNavigate, initialTab = 'overview' }) => {
 
   const vm = buildPatientDashboardViewModel(progressSummary, notifications, prescriptions);
   const firstName = user?.full_name ? user.full_name.split(' ')[0] : 'Patient';
-  const activeExecutableCount = prescriptions.filter((p) => {
-    const activeInCatalog =
-      typeof p.exercise_is_active === 'boolean'
-        ? p.exercise_is_active
-        : isExerciseActive(p.exercise_slug);
-    return activeInCatalog && isSupportedExercise(p.exercise_slug);
-  }).length;
+  const activeExecutableCount = prescriptions.filter(
+    (p) => resolveExerciseActivation(p.exercise_slug, p).isAvailable
+  ).length;
   const hasPrescriptions = prescriptions.length > 0;
 
   const handleStartPrescribedExercise = (assignment) => {

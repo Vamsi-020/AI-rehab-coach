@@ -553,20 +553,84 @@ export function getExerciseDefinition(exerciseId) {
 }
 
 /**
- * Return true only if the exercise is currently active in the application catalog.
- * Preserved inactive exercises return false until reactivated.
- * @param {string|null|undefined} exerciseId
+ * Single authoritative exercise activation & AI support decision.
+ * Honors explicit backend catalog/prescription activation status when present
+ * (preserving Admin Exercise Management overrides), falling back to local
+ * registry defaults only when no backend status was provided.
+ *
+ * @param {string|object|null|undefined} exerciseOrSlug
+ * @param {object|Array|Map|null} [catalogSource=null]
+ * @returns {{ slug: string|null, isActive: boolean, isSupported: boolean, isAvailable: boolean, source: 'catalog'|'fallback' }}
+ */
+export function resolveExerciseActivation(exerciseOrSlug, catalogSource = null) {
+  let slug = null;
+  let explicitStatus = null;
+
+  if (typeof exerciseOrSlug === 'string') {
+    slug = exerciseOrSlug.trim().toLowerCase() || null;
+  } else if (exerciseOrSlug && typeof exerciseOrSlug === 'object') {
+    const rawSlug = exerciseOrSlug.exercise_slug || exerciseOrSlug.slug || exerciseOrSlug.exercise_id;
+    slug = typeof rawSlug === 'string' ? rawSlug.trim().toLowerCase() || null : null;
+    if (typeof exerciseOrSlug.exercise_is_active === 'boolean') {
+      explicitStatus = exerciseOrSlug.exercise_is_active;
+    } else if (typeof exerciseOrSlug.is_active === 'boolean') {
+      explicitStatus = exerciseOrSlug.is_active;
+    }
+  }
+
+  if (catalogSource && typeof catalogSource === 'object') {
+    if (Array.isArray(catalogSource) && slug) {
+      const match = catalogSource.find(
+        (item) => String(item?.slug || item?.exercise_slug || '').trim().toLowerCase() === slug
+      );
+      if (match) {
+        if (typeof match.is_active === 'boolean') explicitStatus = match.is_active;
+        else if (typeof match.exercise_is_active === 'boolean') explicitStatus = match.exercise_is_active;
+      }
+    } else if (catalogSource instanceof Map && slug) {
+      const match = catalogSource.get(slug);
+      if (match && typeof match.is_active === 'boolean') explicitStatus = match.is_active;
+      else if (typeof match === 'boolean') explicitStatus = match;
+    } else {
+      if (typeof catalogSource.exercise_is_active === 'boolean') {
+        explicitStatus = catalogSource.exercise_is_active;
+      } else if (typeof catalogSource.is_active === 'boolean') {
+        explicitStatus = catalogSource.is_active;
+      }
+    }
+  }
+
+  const def = slug ? getExerciseDefinition(slug) : null;
+  const isSupported = Boolean(def);
+  if (typeof explicitStatus === 'boolean') {
+    return {
+      slug,
+      isActive: explicitStatus,
+      isSupported,
+      isAvailable: explicitStatus && isSupported,
+      source: 'catalog',
+    };
+  }
+
+  const fallbackActive = Boolean(slug && !INACTIVE_EXERCISE_SLUGS.includes(slug) && def && def.isActive === true);
+  return {
+    slug,
+    isActive: fallbackActive,
+    isSupported,
+    isAvailable: fallbackActive && isSupported,
+    source: 'fallback',
+  };
+}
+
+/**
+ * Return true only if the exercise is active according to the authoritative decision
+ * (backend catalog / Admin override when provided, else local registry baseline).
+ * @param {string|object|null|undefined} exerciseId
+ * @param {object|Array|Map|null} [catalogDoc=null]
  * @returns {boolean}
  */
 export function isExerciseActive(exerciseId, catalogDoc = null) {
-  if (catalogDoc && typeof catalogDoc.is_active === 'boolean') {
-    return catalogDoc.is_active;
-  }
-  if (!exerciseId || typeof exerciseId !== 'string') return false;
-  const key = exerciseId.trim().toLowerCase();
-  if (!key || INACTIVE_EXERCISE_SLUGS.includes(key)) return false;
-  const def = EXERCISE_DEFINITIONS[key];
-  return Boolean(def && def.isActive === true);
+  return resolveExerciseActivation(exerciseId, catalogDoc).isActive;
 }
 
 /**
@@ -584,31 +648,29 @@ export function getActiveExerciseDefinitions() {
  * @returns {object}
  */
 export function resolveSessionConfig(prescription) {
-  if (!prescription || (!prescription.exercise_slug && !prescription.exercise_id)) {
+  if (!prescription || (!prescription.exercise_slug && !prescription.exercise_id && !prescription.slug)) {
     return { valid: false, reason: 'not_selected', slug: null, definition: null };
   }
 
-  const slug = prescription.exercise_slug || prescription.exercise_id;
+  const slug = prescription.exercise_slug || prescription.slug || prescription.exercise_id;
   const definition = getExerciseDefinition(slug);
   if (!definition) {
     return {
       valid: false,
       reason: 'unsupported_exercise',
       slug,
-      exerciseName: prescription.exercise_name || slug,
+      exerciseName: prescription.exercise_name || prescription.name || slug,
       definition: null,
     };
   }
-  const effectiveActive =
-    typeof prescription.exercise_is_active === 'boolean'
-      ? prescription.exercise_is_active
-      : isExerciseActive(slug);
-  if (!effectiveActive) {
+  const activation = resolveExerciseActivation(slug, prescription);
+  if (!activation.isActive) {
     return {
       valid: false,
       reason: 'inactive_exercise',
       slug,
-      exerciseName: prescription.exercise_name || definition.name || slug,
+      exerciseName: prescription.exercise_name || prescription.name || definition.name || slug,
+      exerciseIsActive: false,
       definition: null,
     };
   }
@@ -626,7 +688,9 @@ export function resolveSessionConfig(prescription) {
     valid: true,
     exerciseId: prescription.exercise_id || slug,
     exerciseSlug: slug,
-    exerciseName: prescription.exercise_name || definition.name,
+    exerciseName: prescription.exercise_name || prescription.name || definition.name,
+    exerciseIsActive: activation.isActive,
+    catalogDoc: { slug, is_active: activation.isActive },
     assignmentId: prescription.is_prescribed ? prescription.id || null : null,
     targetReps,
     targetSets,
@@ -646,4 +710,30 @@ export function resolveSessionConfig(prescription) {
  */
 export function isSupportedExercise(exerciseId) {
   return getExerciseDefinition(exerciseId) !== null;
+}
+
+/**
+ * Build a structured session navigation payload from a catalog exercise card,
+ * preserving authoritative backend activation metadata cleanly.
+ * @param {object|null|undefined} exercise
+ * @returns {object|null}
+ */
+export function buildSessionPayloadFromExercise(exercise) {
+  if (!exercise) return null;
+  const activation = resolveExerciseActivation(exercise.slug, exercise);
+  return {
+    exercise_id: exercise.id || exercise.slug,
+    exercise_slug: exercise.slug,
+    exercise_name: exercise.name || exercise.title,
+    prescribed_reps: Number(exercise.default_reps) || 10,
+    prescribed_sets: Number(exercise.default_sets) || 3,
+    target_rom_degrees: exercise.target_angle_max ?? null,
+    target_hold_seconds: exercise.target_hold_seconds ?? null,
+    target_joint: exercise.targetJoint || null,
+    technique_tips: Array.isArray(exercise.technique_tips) ? exercise.technique_tips : [],
+    description: exercise.description || null,
+    is_active: activation.isActive,
+    exercise_is_active: activation.isActive,
+    is_prescribed: false,
+  };
 }

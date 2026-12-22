@@ -10,8 +10,13 @@ from fastapi.security import OAuth2PasswordBearer
 from jose import JWTError
 
 from backend.app.core.security import decode_access_token
-from backend.app.database.connection import db_manager
-from backend.app.database.collections import Collections
+from backend.app.database.pg_connection import db_request_context, set_db_request_context
+from backend.app.database.pg_helpers import (
+    ensure_aware_utc,
+    is_valid_entity_id,
+    open_pg_session,
+    resolve_jwt_user_dict,
+)
 from backend.app.models.user import UserRole
 
 # Tells FastAPI where clients obtain tokens (used by OpenAPI docs).
@@ -50,40 +55,38 @@ async def get_current_user(token: str = Depends(oauth2_scheme)) -> dict:
     except JWTError:
         raise credentials_exception
 
-    # Fetch user from database
-    collection = db_manager.get_collection(Collections.USERS)
-    if collection is None:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Database is currently unavailable",
-        )
-
-    from bson import ObjectId
-
-    if not ObjectId.is_valid(user_id):
+    if not is_valid_entity_id(user_id):
         raise credentials_exception
 
-    user_doc = await collection.find_one({"_id": ObjectId(user_id)})
+    # Fetch user from PostgreSQL database under verified-JWT identity context
+    token_role = str(payload.get("role") or "").strip().lower() or None
+    with db_request_context(user_id=str(user_id), user_role=token_role, auth_stage="jwt_verify"):
+        async with open_pg_session() as db:
+            user_doc = await resolve_jwt_user_dict(db, user_id)
+
     if user_doc is None:
         raise credentials_exception
 
     # Reject tokens issued prior to an explicit password change timestamp
-    pwd_changed_at = user_doc.get("password_changed_at")
+    pwd_changed_at = ensure_aware_utc(user_doc.get("password_changed_at"))
     token_iat = payload.get("iat")
     if pwd_changed_at is not None and token_iat is not None:
         try:
-            aware_changed = (
-                pwd_changed_at.replace(tzinfo=timezone.utc)
-                if getattr(pwd_changed_at, "tzinfo", None) is None
-                else pwd_changed_at
-            )
-            changed_ts = int(aware_changed.timestamp())
+            changed_ts = int(pwd_changed_at.timestamp())
             if int(token_iat) < changed_ts:
                 raise credentials_exception
         except HTTPException:
             raise
         except (TypeError, ValueError, AttributeError):
             pass
+
+    # Bind request-scoped RLS identity strictly from DB-verified user ID & role
+    # (never from unverified client headers; reset at request end by factory middleware).
+    set_db_request_context(
+        user_id=str(user_doc["id"]),
+        user_role=str(user_doc.get("role") or "").strip().lower(),
+        auth_stage=None,
+    )
 
     return user_doc
 

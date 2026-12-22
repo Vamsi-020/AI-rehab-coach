@@ -1,13 +1,16 @@
-"""Clinic Profile & Settings service layer (Phase 22)."""
+"""Clinic Profile & Settings service layer (SQLAlchemy 2.x Async PostgreSQL)."""
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, Optional
+import uuid
 
 from fastapi import HTTPException, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.app.database.collections import Collections
-from backend.app.database.connection import db_manager
+from backend.app.database.pg_helpers import ensure_aware_utc, open_pg_session, parse_uuid
 from backend.app.models.clinic import DEFAULT_WORKING_DAYS
+from backend.app.models.sql_models import ClinicSettingsORM
 from backend.app.schemas.clinic import (
     ClinicSettingsResponse,
     ClinicSettingsUpdateRequest,
@@ -17,19 +20,8 @@ from backend.app.schemas.clinic import (
 PRIMARY_SETTINGS_KEY = "primary"
 
 
-def _get_col_required():
-    col = db_manager.get_collection(Collections.CLINIC_SETTINGS)
-    if col is None:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Clinic settings collection is currently unavailable.",
-        )
-    return col
-
-
 def _default_settings_dict() -> Dict[str, Any]:
     return {
-        "settings_key": PRIMARY_SETTINGS_KEY,
         "clinic_name": "AI Rehabilitation Coach Clinic",
         "logo_url": None,
         "address": None,
@@ -59,13 +51,14 @@ def _default_settings_dict() -> Dict[str, Any]:
     }
 
 
-def _doc_to_settings_response(doc: Optional[Dict[str, Any]]) -> ClinicSettingsResponse:
+def _orm_to_settings_response(row: Optional[ClinicSettingsORM]) -> ClinicSettingsResponse:
     base = _default_settings_dict()
-    if doc:
+    if row is not None:
         for key in base.keys():
-            if key in doc and doc[key] is not None:
-                base[key] = doc[key]
-    return ClinicSettingsResponse(**{k: v for k, v in base.items() if k != "settings_key"})
+            val = getattr(row, key, None)
+            if val is not None:
+                base[key] = ensure_aware_utc(val) if key == "updated_at" else val
+    return ClinicSettingsResponse(**base)
 
 
 def _settings_to_public(settings_resp: ClinicSettingsResponse) -> PublicClinicProfileResponse:
@@ -88,46 +81,65 @@ def _settings_to_public(settings_resp: ClinicSettingsResponse) -> PublicClinicPr
     )
 
 
-async def get_effective_clinic_settings_safe() -> ClinicSettingsResponse:
-    """Return persisted clinic settings cleanly, falling back to defaults if DB/collection is absent."""
+async def get_effective_clinic_settings_safe(
+    session: Optional[AsyncSession] = None,
+) -> ClinicSettingsResponse:
+    """Return persisted clinic settings cleanly, falling back to defaults if DB is unavailable."""
     try:
-        col = db_manager.get_collection(Collections.CLINIC_SETTINGS)
-        if col is None:
-            return _doc_to_settings_response(None)
-        doc = await col.find_one({"settings_key": PRIMARY_SETTINGS_KEY})
-        return _doc_to_settings_response(doc)
+        async with open_pg_session(session) as db:
+            if session is not None:
+                async with db.begin_nested():
+                    row = (
+                        await db.execute(
+                            select(ClinicSettingsORM).where(
+                                ClinicSettingsORM.settings_key == PRIMARY_SETTINGS_KEY
+                            )
+                        )
+                    ).scalar_one_or_none()
+            else:
+                row = (
+                    await db.execute(
+                        select(ClinicSettingsORM).where(
+                            ClinicSettingsORM.settings_key == PRIMARY_SETTINGS_KEY
+                        )
+                    )
+                ).scalar_one_or_none()
+            return _orm_to_settings_response(row)
     except Exception:
-        return _doc_to_settings_response(None)
+        return _orm_to_settings_response(None)
 
 
 async def get_clinic_settings_admin() -> ClinicSettingsResponse:
     """Retrieve full clinic configuration for Clinic Admin portal."""
-    col = _get_col_required()
-    doc = await col.find_one({"settings_key": PRIMARY_SETTINGS_KEY})
-    return _doc_to_settings_response(doc)
+    async with open_pg_session() as db:
+        row = (
+            await db.execute(
+                select(ClinicSettingsORM).where(
+                    ClinicSettingsORM.settings_key == PRIMARY_SETTINGS_KEY
+                )
+            )
+        ).scalar_one_or_none()
+        return _orm_to_settings_response(row)
 
 
 async def get_public_clinic_profile() -> PublicClinicProfileResponse:
     """Return read-only clinic identity, hours, and payment note for authenticated users."""
-    col = _get_col_required()
-    doc = await col.find_one({"settings_key": PRIMARY_SETTINGS_KEY})
-    settings_resp = _doc_to_settings_response(doc)
-    return _settings_to_public(settings_resp)
+    async with open_pg_session() as db:
+        row = (
+            await db.execute(
+                select(ClinicSettingsORM).where(
+                    ClinicSettingsORM.settings_key == PRIMARY_SETTINGS_KEY
+                )
+            )
+        ).scalar_one_or_none()
+        return _settings_to_public(_orm_to_settings_response(row))
 
 
 async def update_clinic_settings(
     admin_user: Dict[str, Any],
     payload: ClinicSettingsUpdateRequest,
 ) -> ClinicSettingsResponse:
-    """Validate and persist Clinic Profile & Settings into MongoDB (Admin only)."""
-    col = _get_col_required()
-    existing = await col.find_one({"settings_key": PRIMARY_SETTINGS_KEY})
-    base = _default_settings_dict()
-    if existing:
-        for k, v in existing.items():
-            if k in base and v is not None:
-                base[k] = v
-
+    """Validate and persist Clinic Profile & Settings into PostgreSQL (Admin only)."""
     raw_updates = payload.model_dump(exclude_unset=True)
     if not raw_updates:
         raise HTTPException(
@@ -135,29 +147,61 @@ async def update_clinic_settings(
             detail="No valid clinic settings fields provided for update.",
         )
 
-    merged = {**base, **raw_updates}
-    if merged["closing_time"] <= merged["opening_time"]:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="closing_time must be strictly after opening_time.",
+    async with open_pg_session() as db:
+        existing = (
+            await db.execute(
+                select(ClinicSettingsORM).where(
+                    ClinicSettingsORM.settings_key == PRIMARY_SETTINGS_KEY
+                )
+            )
+        ).scalar_one_or_none()
+
+        base = _default_settings_dict()
+        if existing is not None:
+            for k in base.keys():
+                val = getattr(existing, k, None)
+                if val is not None:
+                    base[k] = val
+
+        merged = {**base, **raw_updates}
+        if merged["closing_time"] <= merged["opening_time"]:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="closing_time must be strictly after opening_time.",
+            )
+
+        now = datetime.now(timezone.utc)
+        admin_name = admin_user.get("full_name") or admin_user.get("name") or "Administrator"
+        admin_uuid = parse_uuid(admin_user.get("_id") or admin_user.get("id"))
+
+        if existing is not None:
+            for k, v in merged.items():
+                if k in ("updated_at", "updated_by_name"):
+                    continue
+                if hasattr(existing, k):
+                    setattr(existing, k, v)
+            existing.updated_by_user_id = admin_uuid
+            existing.updated_by_name = admin_name
+            existing.updated_at = now
+            await db.flush()
+            await db.refresh(existing)
+            return _orm_to_settings_response(existing)
+
+        row_kwargs = {
+            k: v
+            for k, v in merged.items()
+            if k not in ("updated_at", "updated_by_name") and hasattr(ClinicSettingsORM, k)
+        }
+        new_row = ClinicSettingsORM(
+            id=uuid.uuid4(),
+            settings_key=PRIMARY_SETTINGS_KEY,
+            updated_by_user_id=admin_uuid,
+            updated_by_name=admin_name,
+            created_at=now,
+            updated_at=now,
+            **row_kwargs,
         )
-
-    now = datetime.utcnow()
-    admin_name = admin_user.get("full_name") or admin_user.get("name") or "Administrator"
-    merged["settings_key"] = PRIMARY_SETTINGS_KEY
-    merged["updated_by_user_id"] = admin_user.get("_id")
-    merged["updated_by_name"] = admin_name
-    merged["updated_at"] = now
-    if existing and existing.get("created_at"):
-        merged["created_at"] = existing["created_at"]
-    else:
-        merged["created_at"] = now
-
-    if existing and existing.get("_id"):
-        await col.update_one({"_id": existing["_id"]}, {"$set": merged})
-        saved = await col.find_one({"_id": existing["_id"]}) or merged
-    else:
-        await col.insert_one(merged)
-        saved = await col.find_one({"settings_key": PRIMARY_SETTINGS_KEY}) or merged
-
-    return _doc_to_settings_response(saved)
+        db.add(new_row)
+        await db.flush()
+        await db.refresh(new_row)
+        return _orm_to_settings_response(new_row)
